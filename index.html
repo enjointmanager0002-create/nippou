@@ -1554,7 +1554,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.11.09-3';
+const APP_VERSION = 'v2026.11.15-1';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -5682,6 +5682,19 @@ const KINMU_TO_SHIFT = {
   'S夜勤(22:00-翌9:00)':  '短B',
 };
 
+// シフトコード → 人が読める勤務時間ラベル（KINMU_TO_SHIFTを逆引きして生成）
+// 例: '夜C' → '夕朝勤(16:00-翌9:00)'
+const SHIFT_LABEL = (() => {
+  const m = {};
+  for (const [kinmu, code] of Object.entries(KINMU_TO_SHIFT)) m[code] = kinmu;
+  return m;
+})();
+function _shiftTitle(code) {
+  if (!code) return '';
+  const lbl = SHIFT_LABEL[code];
+  return lbl ? `${code}：${lbl}` : code;
+}
+
 let _jininTsv = '';
 
 // ---- 勤怠データ照合 ----
@@ -6043,15 +6056,17 @@ function _renderJininTables(staffList, dates, nightData, sodaninHours, year, mon
 
       if (aVal && s && aVal !== s) {
         // 不一致：日報値を赤、勤怠値を下段に表示
-        return `<td style="${TD};background:#fff0f0;color:#c62828;font-weight:700">`
+        const tip = `日報 ${_shiftTitle(s)} ／ 勤怠 ${_shiftTitle(aVal)}`;
+        return `<td style="${TD};background:#fff0f0;color:#c62828;font-weight:700" title="${escHtml(tip)}">`
           + `${escHtml(s)}<div style="font-size:9px;color:#e57373;line-height:1.1">${escHtml(aVal)}</div></td>`;
       } else if (!s && aVal) {
         // 日報になし・勤怠にあり
-        return `<td style="${TD};background:#fff8e1;color:#e65100;font-weight:700">`
+        return `<td style="${TD};background:#fff8e1;color:#e65100;font-weight:700" title="${escHtml('勤怠 ' + _shiftTitle(aVal))}">`
           + `×<div style="font-size:9px;color:#fb8c00;line-height:1.1">${escHtml(aVal)}</div></td>`;
       } else {
         const color = s ? '' : 'color:#ccc;';
-        return `<td style="${TD};${color}">${s || '×'}</td>`;
+        const tip = s ? ` title="${escHtml(_shiftTitle(s))}"` : '';
+        return `<td style="${TD};${color}"${tip}>${s || '×'}</td>`;
       }
     }).join('');
     nightRows += `<tr><td style="${TDL}">${escHtml(staff)}</td>${cells}</tr>`;
@@ -6069,6 +6084,40 @@ function _renderJininTables(staffList, dates, nightData, sodaninHours, year, mon
   }
 
   const tblStyle = 'border-collapse:collapse;min-width:100%';
+
+  // 勤務コードの凡例（クリックで開閉。ホバー表示が効かないタッチ端末でも確認できる）
+  const legendGroups = [
+    { title: '通し夜勤（夕朝勤・翌9:00まで）', codes: ['夜A','夜B','夜C','遅A','遅B','遅C'] },
+    { title: '夕勤のみ（21:00まで）',          codes: ['夕A','夕B','夕C','夕D'] },
+    { title: 'ショート夜勤（S夜勤・翌9:00まで）', codes: ['短A','短B'] },
+  ];
+  const legTH = 'padding:3px 8px;border:1px solid #bbb;background:#f5f5f5;font-size:11px;text-align:left;white-space:nowrap';
+  const legTD = 'padding:3px 8px;border:1px solid #e0e0e0;font-size:11px;white-space:nowrap';
+  const legendBody = legendGroups.map(g => {
+    const rows = g.codes.map(c =>
+      `<tr><td style="${legTD};font-weight:700;text-align:center">${c}</td>`
+      + `<td style="${legTD}">${escHtml(SHIFT_LABEL[c] || '—')}</td>`
+      + `<td style="${legTD};text-align:center">${SHIFT_HOURS[c]?SHIFT_HOURS[c].today:''}</td>`
+      + `<td style="${legTD};text-align:center">${SHIFT_HOURS[c]?SHIFT_HOURS[c].next:''}</td></tr>`
+    ).join('');
+    return `<tr><td colspan="4" style="${legTD};background:#fafafa;font-weight:700;color:var(--primary)">${escHtml(g.title)}</td></tr>${rows}`;
+  }).join('');
+  const legend = `
+    <details style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:12px;color:var(--primary);font-weight:700">勤務コードの凡例を表示（夜C・遅A などの勤務時間）</summary>
+      <div style="overflow-x:auto;margin-top:8px">
+        <table style="border-collapse:collapse">
+          <thead><tr>
+            <th style="${legTH};text-align:center">コード</th>
+            <th style="${legTH}">勤務形態・時間</th>
+            <th style="${legTH};text-align:center">当日(h)</th>
+            <th style="${legTH};text-align:center">翌日(h)</th>
+          </tr></thead>
+          <tbody>${legendBody}</tbody>
+        </table>
+      </div>
+      <div style="font-size:11px;color:#888;margin-top:6px">※ 表の夜間従事者セルにマウスを乗せても勤務時間が表示されます。</div>
+    </details>`;
 
   return `
     <div class="card" style="margin-top:12px">
@@ -6093,6 +6142,8 @@ function _renderJininTables(staffList, dates, nightData, sodaninHours, year, mon
           <tbody>${nightRows}</tbody>
         </table>
       </div>
+
+      ${legend}
 
       <div style="font-size:11px;color:#888;margin-top:10px">
         ※ 世話人時間 = 前日シフトの翌日時間 + 当日シフトの当日時間

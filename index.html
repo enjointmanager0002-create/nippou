@@ -1556,7 +1556,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.09-2';
+const APP_VERSION = 'v2026.12.09-3';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -7802,6 +7802,44 @@ function commuteDeleteLocation(name) {
   _renderCommuteArea();
 }
 
+// --- 職員の自宅住所の登録・編集・削除（従来はExcel住所マスタ取込のみ） ---
+function commuteSaveStaffAddr(norm, idx) {
+  const addr = (document.getElementById(`commute-sa-addr-${idx}`)?.value || '').trim();
+  const d = _getCommute();
+  if (!d.staffAddr[norm]) d.staffAddr[norm] = { code: null, addr: '', disp: norm };
+  d.staffAddr[norm].addr = addr;
+  _setCommute(d);
+  // 一覧(details)を開いたまま続けて編集できるよう、ここでは再描画しない
+  showToast(`${d.staffAddr[norm].disp || norm} の住所を保存しました`, 'success');
+}
+
+function commuteDeleteStaffAddr(norm) {
+  const d = _getCommute();
+  const disp = d.staffAddr[norm]?.disp || norm;
+  if (!confirm(`${disp} の住所登録を削除しますか？`)) return;
+  delete d.staffAddr[norm];
+  _setCommute(d);
+  _renderCommuteArea();
+}
+
+function commuteAddStaffAddr() {
+  const code = (document.getElementById('commute-sa-new-code')?.value || '').trim();
+  const name = (document.getElementById('commute-sa-new-name')?.value || '').trim();
+  const addr = (document.getElementById('commute-sa-new-addr')?.value || '').trim();
+  if (!name || !addr) { showToast('氏名と自宅住所を入力してください', 'error'); return; }
+  const d = _getCommute();
+  const norm = _commuteNorm(name);
+  const existing = d.staffAddr[norm];
+  d.staffAddr[norm] = {
+    code: code !== '' ? Number(code) : (existing ? existing.code : null),
+    addr,
+    disp: name,
+  };
+  _setCommute(d);
+  showToast(`${name} を登録しました`, 'success');
+  _renderCommuteArea();
+}
+
 function commuteAssignTraining(key, place) {
   const d = _getCommute();
   if (place) d.trainingAssign[key] = place;
@@ -8191,6 +8229,30 @@ function _renderCommuteArea() {
           <input id="commute-loc-name" class="form-input" placeholder="勤務地名（例: サテライト南大類）" style="margin:0;width:180px;font-size:12px">
           <input id="commute-loc-addr" class="form-input" placeholder="住所（例: 高崎市南大類町1293-2）" style="margin:0;flex:1;min-width:200px;font-size:12px">
           <button class="btn btn-secondary" style="width:auto;padding:6px 14px;font-size:12px" onclick="commuteAddLocation()">追加</button>
+        </div>
+      </div>
+    </details>
+
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--primary)">職員の自宅住所の登録・編集（${nStaff}名）</summary>
+      <div style="padding:8px 0">
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">自宅住所を登録すると距離の自動計算（地図サービス）の対象になります。住所を直したら各行の「保存」を押してください。氏名は勤怠CSVの表記に合わせると自動で紐づきます。</div>
+        ${Object.entries(d.staffAddr).sort((a, b) => ((a[1].code ?? 999999) - (b[1].code ?? 999999))).map(([norm, s], idx) => `
+          <div style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:4px;flex-wrap:wrap">
+            <span style="min-width:28px;color:var(--text-muted)">${s.code ?? ''}</span>
+            <span style="font-weight:600;min-width:90px">${escHtml(s.disp || norm)}</span>
+            <input id="commute-sa-addr-${idx}" class="form-input" value="${escHtml(s.addr || '')}" placeholder="自宅住所（例: 高崎市◯◯町1-2-3）" style="margin:0;flex:1;min-width:200px;font-size:12px">
+            <button class="btn btn-secondary" style="width:auto;padding:4px 10px;font-size:11px" onclick="commuteSaveStaffAddr('${escJsAttr(norm)}', ${idx})">保存</button>
+            <button class="btn btn-secondary" style="width:auto;padding:4px 8px;font-size:11px;color:#c62828;border-color:#c62828" onclick="commuteDeleteStaffAddr('${escJsAttr(norm)}')">削除</button>
+          </div>`).join('')}
+        <div style="border-top:1px solid var(--border);margin-top:8px;padding-top:8px">
+          <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">新しい職員を追加（氏名は勤怠CSVの表記に合わせてください）</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <input id="commute-sa-new-code" class="form-input" placeholder="個人コード(任意)" style="margin:0;width:120px;font-size:12px">
+            <input id="commute-sa-new-name" class="form-input" placeholder="氏名" style="margin:0;width:120px;font-size:12px">
+            <input id="commute-sa-new-addr" class="form-input" placeholder="自宅住所" style="margin:0;flex:1;min-width:180px;font-size:12px">
+            <button class="btn btn-secondary" style="width:auto;padding:6px 14px;font-size:12px" onclick="commuteAddStaffAddr()">追加</button>
+          </div>
         </div>
       </div>
     </details>

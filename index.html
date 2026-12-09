@@ -1556,7 +1556,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.09-3';
+const APP_VERSION = 'v2026.12.10-1';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -2607,9 +2607,16 @@ function checkAdminPin() {
 // ==============================
 // FORM INIT & RENDERING
 // ==============================
+// 端末のローカル日付を YYYY-MM-DD で返す。
+// ※ toISOString() はUTCになり、日本時間の午前9時前は前日の日付になってしまうため使わない。
+function _localDateStr(dt) {
+  const d = dt || new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function initForm() {
   const today = new Date();
-  document.getElementById('input-date').value = today.toISOString().slice(0, 10);
+  document.getElementById('input-date').value = _localDateStr(today);
   state.timeSlot = null;
   state.staffMeal = null;
   state.selectedHome = null;
@@ -2653,11 +2660,11 @@ async function _renderInputSummary() {
   const seq = ++_inputSummarySeq;
   body.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:6px">読み込み中...</div>';
   try {
-    const dateVal = document.getElementById('input-date').value || new Date().toISOString().slice(0, 10);
+    const dateVal = document.getElementById('input-date').value || _localDateStr();
     const ym = dateVal.slice(0, 7);
     const [yy, mm] = ym.split('-').map(Number);
     const lastDay = new Date(yy, mm, 0).getDate();
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = _localDateStr();
 
     const normHm = s => String(s || '').replace(/[\s　]+/g, '').replace(/住居$/, '');
     const all = await fetchRowsForDupCheck();
@@ -3722,7 +3729,7 @@ const _ALLROWS_TTL = 120000; // 120秒
 function saveDraft() {
   const dateEl = document.getElementById('input-date');
   const date = dateEl ? dateEl.value : '';
-  const today = new Date().toISOString().slice(0, 10);
+  const today = _localDateStr();
   if (!date || date !== today) return;
   if (!state.timeSlot && !Object.keys(state.residentData || {}).length) return;
   try {
@@ -3747,8 +3754,9 @@ function checkAndOfferDraftRestore() {
   let draft;
   try { draft = JSON.parse(raw); } catch { clearDraft(); return; }
   const age = Date.now() - (draft.savedAt || 0);
-  const today = new Date().toISOString().slice(0, 10);
-  if (age > 6 * 3600 * 1000 || draft.date !== today) { clearDraft(); return; }
+  // 20時間以内は保持（夜間に入力→翌朝に見直すケースで消えないように）。
+  // 日付が違っても破棄せず復元候補として提示する（復元時は下書きの日付がそのまま入力欄に入る）。
+  if (age > 20 * 3600 * 1000) { clearDraft(); return; }
   const hasData = draft.timeSlot || Object.keys(draft.residentData || {}).length;
   if (!hasData) return;
   // トークン失効リダイレクトからの復帰時は、バナー任せにせず入力内容を自動復元する。
@@ -3767,7 +3775,7 @@ function checkAndOfferDraftRestore() {
 
 function showDraftRestoreBanner(draft) {
   if (document.getElementById('draft-restore-banner')) return;
-  const label = [draft.selectedHome, draft.timeSlot].filter(Boolean).join(' / ');
+  const label = [draft.date, draft.selectedHome, draft.timeSlot].filter(Boolean).join(' / ');
   const banner = document.createElement('div');
   banner.id = 'draft-restore-banner';
   banner.style.cssText = [
@@ -7826,7 +7834,10 @@ function commuteAddStaffAddr() {
   const code = (document.getElementById('commute-sa-new-code')?.value || '').trim();
   const name = (document.getElementById('commute-sa-new-name')?.value || '').trim();
   const addr = (document.getElementById('commute-sa-new-addr')?.value || '').trim();
-  if (!name || !addr) { showToast('氏名と自宅住所を入力してください', 'error'); return; }
+  const noCommute = !!document.getElementById('commute-sa-new-nofee')?.checked;
+  if (!name || (!addr && !noCommute)) {
+    showToast('氏名と自宅住所を入力してください（交通費なしの場合は住所不要）', 'error'); return;
+  }
   const d = _getCommute();
   const norm = _commuteNorm(name);
   const existing = d.staffAddr[norm];
@@ -7834,10 +7845,20 @@ function commuteAddStaffAddr() {
     code: code !== '' ? Number(code) : (existing ? existing.code : null),
     addr,
     disp: name,
+    noCommute,
   };
   _setCommute(d);
   showToast(`${name} を登録しました`, 'success');
   _renderCommuteArea();
+}
+
+// 職員ごとの「交通費なし」設定（雇用条件で自宅からの交通費を支給しない職員）
+function commuteToggleNoCommute(norm, checked) {
+  const d = _getCommute();
+  if (!d.staffAddr[norm]) d.staffAddr[norm] = { code: null, addr: '', disp: norm };
+  d.staffAddr[norm].noCommute = !!checked;
+  _setCommute(d);
+  showToast(`${d.staffAddr[norm].disp || norm} を「${checked ? '交通費なし' : '交通費あり'}」に設定しました`, 'success');
 }
 
 function commuteAssignTraining(key, place) {
@@ -7975,6 +7996,8 @@ function _calcCommute(ym) {
   const needBase = []; // 勤務パターンに住居名がなく、基本勤務地も未設定の職員
   for (const rec of (d.attendDays[ym] || [])) {
     const norm = _commuteNorm(rec.name);
+    // 雇用条件で自宅からの交通費を支給しない職員は常に0円（住所・距離の登録不要）
+    if (d.staffAddr[norm] && d.staffAddr[norm].noCommute) { addKm(norm, rec.name, 0); continue; }
 
     // 会議(研修)地Aの後にそのまま別住居Bで勤務する直行日（A 研修+B 勤務 形式）。
     // 実移動＝自宅→A→B→自宅 で計算する（通常の往復ではなく三角経路）。
@@ -8033,6 +8056,7 @@ function _calcCommute(ym) {
   //   通常の通勤計算に含まれる自宅⇔勤務地往復を差し引いた純増分を加算
   for (const t of (d.trainingDays[ym] || [])) {
     const norm = _commuteNorm(t.name);
+    if (d.staffAddr[norm] && d.staffAddr[norm].noCommute) { addKm(norm, t.name, 0); continue; } // 交通費なしの職員
     const key = `${t.date}|${norm}`;
     const place = d.trainingAssign[key];
     if (!place) { unassigned.push(t); continue; }
@@ -8241,7 +8265,8 @@ function _renderCommuteArea() {
           <div style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:4px;flex-wrap:wrap">
             <span style="min-width:28px;color:var(--text-muted)">${s.code ?? ''}</span>
             <span style="font-weight:600;min-width:90px">${escHtml(s.disp || norm)}</span>
-            <input id="commute-sa-addr-${idx}" class="form-input" value="${escHtml(s.addr || '')}" placeholder="自宅住所（例: 高崎市◯◯町1-2-3）" style="margin:0;flex:1;min-width:200px;font-size:12px">
+            <input id="commute-sa-addr-${idx}" class="form-input" value="${escHtml(s.addr || '')}" placeholder="自宅住所（例: 高崎市◯◯町1-2-3）" style="margin:0;flex:1;min-width:180px;font-size:12px" ${s.noCommute ? 'disabled' : ''}>
+            <label style="font-size:11px;white-space:nowrap;display:flex;align-items:center;gap:3px" title="自宅からの交通費を支給しない職員はチェック"><input type="checkbox" ${s.noCommute ? 'checked' : ''} onchange="commuteToggleNoCommute('${escJsAttr(norm)}', this.checked)">交通費なし</label>
             <button class="btn btn-secondary" style="width:auto;padding:4px 10px;font-size:11px" onclick="commuteSaveStaffAddr('${escJsAttr(norm)}', ${idx})">保存</button>
             <button class="btn btn-secondary" style="width:auto;padding:4px 8px;font-size:11px;color:#c62828;border-color:#c62828" onclick="commuteDeleteStaffAddr('${escJsAttr(norm)}')">削除</button>
           </div>`).join('')}
@@ -8250,7 +8275,8 @@ function _renderCommuteArea() {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <input id="commute-sa-new-code" class="form-input" placeholder="個人コード(任意)" style="margin:0;width:120px;font-size:12px">
             <input id="commute-sa-new-name" class="form-input" placeholder="氏名" style="margin:0;width:120px;font-size:12px">
-            <input id="commute-sa-new-addr" class="form-input" placeholder="自宅住所" style="margin:0;flex:1;min-width:180px;font-size:12px">
+            <input id="commute-sa-new-addr" class="form-input" placeholder="自宅住所" style="margin:0;flex:1;min-width:160px;font-size:12px">
+            <label style="font-size:11px;white-space:nowrap;display:flex;align-items:center;gap:3px"><input type="checkbox" id="commute-sa-new-nofee">交通費なし</label>
             <button class="btn btn-secondary" style="width:auto;padding:6px 14px;font-size:12px" onclick="commuteAddStaffAddr()">追加</button>
           </div>
         </div>

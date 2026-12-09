@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <!-- セキュリティ: 通信先を自サイト・Microsoft(認証/Graph/SharePoint)・Anthropicに限定し、万一のXSS時の情報持ち出しを遮断 -->
-  <meta http-equiv="Content-Security-Policy" content="connect-src 'self' https://graph.microsoft.com https://*.graph.microsoft.com https://login.microsoftonline.com https://login.microsoft.com https://*.sharepoint.com https://*.svc.ms https://api.anthropic.com; object-src 'none'; base-uri 'self';">
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'self' https://graph.microsoft.com https://*.graph.microsoft.com https://login.microsoftonline.com https://login.microsoft.com https://*.sharepoint.com https://*.svc.ms https://api.anthropic.com https://nominatim.openstreetmap.org https://router.project-osrm.org; object-src 'none'; base-uri 'self';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -1556,7 +1556,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.09-1';
+const APP_VERSION = 'v2026.12.09-2';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -8068,7 +8068,7 @@ function _commuteAddrVariants(address) {
 const _sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function _commuteGeocode(addr, d) {
-  if (addr in d.geoCache) return d.geoCache[addr];
+  if (d.geoCache[addr]) return d.geoCache[addr]; // 成功分のみキャッシュ利用（null=失敗は毎回再試行）
   let result = null;
   for (const q of _commuteAddrVariants(addr)) {
     try {
@@ -8080,7 +8080,7 @@ async function _commuteGeocode(addr, d) {
     await _sleep(1100); // Nominatim利用規約: 1秒/リクエスト
     if (result) break;
   }
-  d.geoCache[addr] = result;
+  if (result) d.geoCache[addr] = result; // 失敗(null)はキャッシュしない＝CSP等の一時的失敗後に再試行できる
   return result;
 }
 

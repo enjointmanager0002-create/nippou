@@ -1222,7 +1222,7 @@
         <button class="btn btn-secondary" style="width:auto;padding:6px 14px;font-size:12px" onclick="copyBudgetText()">コピー</button>
       </div>
       <textarea id="budget-output-text" readonly
-        style="width:100%;min-height:200px;font-size:14px;line-height:1.8;border:1px solid var(--border);border-radius:8px;padding:12px;background:#f9f9f9;resize:vertical;box-sizing:border-box;font-family:inherit"></textarea>
+        style="width:100%;min-height:280px;font-size:14px;line-height:1.8;border:1px solid var(--border);border-radius:8px;padding:12px;background:#f9f9f9;resize:vertical;box-sizing:border-box;font-family:inherit"></textarea>
     </div>
 
   </div>
@@ -1556,7 +1556,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.16-1';
+const APP_VERSION = 'v2026.12.28-1';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -5646,8 +5646,10 @@ function generateBudgetText() {
 
   const text = [
     'お世話になっております。',
-    `　${y}年${m}月の食材費と日用品費の金額をお知らせいたします。`,
+    `${y}年${m}月の食材費と日用品費の金額をお知らせいたします。`,
+    '',
     ...lines,
+    '',
     '上記、ご確認の程、よろしくお願いいたします。'
   ].join('\n');
 

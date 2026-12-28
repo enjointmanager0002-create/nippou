@@ -958,6 +958,12 @@
       </div>
 
       <div class="card">
+        <div class="card-title">個別支援計画書の管理</div>
+        <p style="font-size:12px;color:#888;margin:0 0 12px">モニタリング・原案・支援者会議・本案の日付を記録し、本案の5か月後に更新対象者として表示します</p>
+        <button class="btn btn-primary" onclick="showPlanScreen()">個別支援計画書の管理を開く</button>
+      </div>
+
+      <div class="card">
         <div class="card-title">請求書・社労士管理</div>
         <p style="font-size:12px;color:#888;margin:0 0 12px">入居者への請求書CSV（freee形式）と社労士提出Excelシートを作成します</p>
         <button class="btn btn-primary" onclick="showInvoiceScreen()">請求書・社労士管理を開く</button>
@@ -1331,6 +1337,48 @@
   </div>
 </div>
 
+<!-- 個別支援計画書の管理 -->
+<div id="screen-plan" class="hidden">
+  <div class="app-header">
+    <div class="app-header-title">個別支援計画書の管理</div>
+    <div class="app-header-user">
+      <button class="btn-logout" onclick="showScreen('settings')">← 戻る</button>
+      <button class="btn-logout" onclick="logout()">ログアウト</button>
+    </div>
+  </div>
+  <div class="app-content">
+    <div class="card">
+      <label class="form-label" for="plan-month">更新時期を調べる月</label>
+      <input type="month" id="plan-month" class="form-input" style="margin:0" onchange="renderPlan()">
+      <div style="font-size:11px;color:var(--text-muted);margin-top:8px">次回更新＝済んだ本案の日の5か月後。先の日付の本案は「予定」として扱い、その日が来るまで更新対象に残ります。体験利用は対象外です。</div>
+    </div>
+    <div id="plan-due"></div>
+    <label style="display:block;font-size:13px;margin:8px 4px"><input type="checkbox" id="plan-show-left" onchange="renderPlan()"> 退去した人も一覧に表示する</label>
+    <div id="plan-list"></div>
+    <div class="card">
+      <details>
+        <summary style="cursor:pointer;font-weight:700;color:var(--primary)">Excelから取り込む（最初の1回用）</summary>
+        <p style="font-size:12px;color:#888">Excelの「住居名」から「本案」までの6列（A〜F列）をコピーして、下に貼り付けてください。種別はすべて「本利用」で入るため、体験利用の回は取り込んだ後に変更してください。</p>
+        <textarea id="plan-paste" class="form-input" style="min-height:100px;font-size:12px"></textarea>
+        <button class="btn btn-secondary" style="margin-top:8px" onclick="importPlanPaste()">内容を確認して取り込む</button>
+      </details>
+    </div>
+  </div>
+</div>
+
+<div id="plan-edit-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9000;overflow-y:auto">
+  <div style="background:#fff;border-radius:16px;padding:16px;width:min(480px,94vw);margin:24px auto">
+    <div id="plan-edit-title" style="font-size:16px;font-weight:700;margin-bottom:10px"></div>
+    <button type="button" class="btn btn-secondary" style="margin-bottom:10px" onclick="addPlanRow()">＋ 新しい回を追加</button>
+    <div id="plan-edit-rows"></div>
+    <label style="display:block;font-size:13px;margin:8px 0"><input type="checkbox" id="plan-edit-left"> 退去済み（更新対象から外す）</label>
+    <div style="display:flex;gap:8px">
+      <button type="button" class="btn btn-secondary" style="flex:1" onclick="closePlanPerson()">キャンセル</button>
+      <button type="button" class="btn btn-primary" id="plan-edit-save" style="flex:1" onclick="savePlanPerson()">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- KASAN SCREEN -->
 <div id="screen-kasan" class="hidden">
   <div class="app-header">
@@ -1572,7 +1620,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-5';
+const APP_VERSION = 'v2026.12.28-6';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -3643,7 +3691,7 @@ function showScreen(name) {
   if (['main', 'settings', 'viewer', 'usage', 'budget', 'jinin', 'invoice', 'kasan', 'kadou'].includes(name)) {
     try { sessionStorage.setItem('nippou_last_screen', name); } catch {}
   }
-  ['loading', 'login', 'main', 'success', 'settings', 'viewer', 'usage', 'budget', 'jinin', 'invoice', 'kasan', 'kadou'].forEach(s => {
+  ['loading', 'login', 'main', 'success', 'settings', 'viewer', 'usage', 'budget', 'jinin', 'invoice', 'kasan', 'kadou', 'plan'].forEach(s => {
     const el = document.getElementById(`screen-${s}`);
     if (el) el.classList.toggle('hidden', s !== name);
   });
@@ -10086,6 +10134,272 @@ ${LW_TASK_RULES}
   } finally {
     btn.disabled = false;
   }
+}
+
+// ==============================
+// 個別支援計画書の管理
+// 日付は SharePoint の「個別支援計画.json」に保存する。利用者の情報なので端末には残さない
+// ==============================
+const PLAN_FILE = '個別支援計画.json';
+const PLAN_STEPS = [['mon', 'モニタリング'], ['draft', '原案'], ['meet', '支援者会議'], ['final', '本案']];
+let _planData = null;   // { people: [{ id, home, name, left, records: [{ kind, mon, draft, meet, final }] }] }
+let _planOpenId = '';
+const _planTrial = r => r.kind === '体験利用'; // 種別が無い記録は本利用として扱う
+
+const _planNorm = s => String(s || '').normalize('NFKC').replace(/\s/g, '');
+const _planNewId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const _planJp = s => s ? s.replace(/-/g, '/') : '';
+
+// Excelの EDATE と同じ数え方（月末は、その月の最終日に合わせる）
+function _planAddMonths(ds, n) {
+  const [y, m, d] = ds.split('-').map(Number);
+  const t = new Date(y, m - 1 + n, 1);
+  const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  return _nsFmt(new Date(t.getFullYear(), t.getMonth(), Math.min(d, last)));
+}
+
+// 今日までに済んだ最新の本案を基準にする。先の日付の本案は「予定」とみなし、済んだことにはしない
+// 体験利用は更新時期・6か月の期限の対象外。最新の本案が体験利用なら、本利用の本案が済むまで「体験利用」とする
+function _planStatus(p, today) {
+  const done = p.records.filter(r => r.final && r.final <= today).sort((a, b) => a.final.localeCompare(b.final));
+  const latest = done[done.length - 1];
+  const base = latest ? latest.final : '';
+  const trial = latest ? _planTrial(latest) : p.records.length > 0 && p.records.every(_planTrial);
+  const next = base && !trial ? _planAddMonths(base, 5) : '';
+  const limit = base && !trial ? _planAddMonths(base, 6) : '';
+  // 作成中の記録：本案がまだ（または予定）で、前回の本案より後のもの
+  const cur = p.records.filter(r => !(r.final && r.final <= today) && PLAN_STEPS.some(([k]) => r[k] && r[k] > base)).pop() || null;
+  let level = 'ok';
+  if (trial) level = 'trial';
+  else if (!base) level = 'none';
+  else if (today > limit) level = 'over';
+  else if (next.slice(0, 7) <= today.slice(0, 7)) level = 'due';
+  else if (next.slice(0, 7) === _planAddMonths(today, 1).slice(0, 7)) level = 'soon';
+  return { base, next, limit, cur, level };
+}
+
+function _planProgress(cur, today) {
+  if (!cur) return '未着手';
+  return (_planTrial(cur) ? '（体験利用）' : '') + PLAN_STEPS.filter(([k]) => cur[k]).map(([k, label]) =>
+    `${label} ${_planJp(cur[k]).slice(5)}${cur[k] > today ? '予定' : '済'}`).join('、');
+}
+
+async function _planLoad() {
+  await initSharepointDrive();
+  const headers = { Authorization: `Bearer ${await getToken()}` };
+  const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}`);
+  const meta = await fetch(url + '?$select=id,eTag', { headers, cache: 'no-store' });
+  if (meta.status === 404) return { data: { people: [] }, etag: '' };
+  if (!meta.ok) throw new Error(`読み込みエラー（${meta.status}）`);
+  const etag = (await meta.json()).eTag;
+  const res = await fetch(url + ':/content', { headers, cache: 'no-store' });
+  if (!res.ok) throw new Error(`読み込みエラー（${res.status}）`);
+  const data = await res.json();
+  if (!Array.isArray(data.people)) throw new Error('保存データの形式が正しくありません');
+  return { data, etag };
+}
+
+// 最新のデータを読み直してから変更を当てて保存する（管理者が同時に使っても、相手の入力を消さない）
+async function _planUpdate(change) {
+  for (let i = 0; i < 3; i++) {
+    const { data, etag } = await _planLoad();
+    change(data);
+    const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}:/content`) +
+      (etag ? '' : '?@microsoft.graph.conflictBehavior=fail');
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${await getToken()}`, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) },
+      body: new TextEncoder().encode(JSON.stringify(data, null, 2)),
+    });
+    if (res.ok) { _planData = data; return; }
+    if (res.status !== 412 && res.status !== 409) throw new Error(`保存エラー（${res.status}）`);
+  }
+  throw new Error('ほかの人の保存と重なりました。もう一度お試しください');
+}
+
+// 設定画面の利用者のうち、まだ記録がない人も一覧に出す（登録漏れに気づけるように）
+function _planPeople() {
+  const known = new Set(_planData.people.map(p => _planNorm(p.name)));
+  const extra = [];
+  for (const h of getSettings().homes) for (const r of h.residents) {
+    const n = _planNorm(r.name);
+    if (!n || known.has(n)) continue;
+    known.add(n);
+    extra.push({ id: 'new:' + n, home: h.name, name: r.name, left: false, records: [] });
+  }
+  return [..._planData.people, ...extra];
+}
+
+async function showPlanScreen() {
+  if (sessionStorage.getItem('admin_unlocked') !== '1') { showToast('管理者PINの入力が必要です', 'error'); return; }
+  showScreen('plan');
+  _planOpenId = '';
+  document.getElementById('plan-month').value = _nsFmt(new Date()).slice(0, 7);
+  document.getElementById('plan-due').innerHTML = '<div class="card">読み込み中...</div>';
+  document.getElementById('plan-list').innerHTML = '';
+  try {
+    _planData = (await _planLoad()).data;
+    renderPlan();
+  } catch (e) {
+    _planData = null;
+    document.getElementById('plan-due').innerHTML = `<div class="card" style="color:#c62828">${escHtml(e.message)}。画面を開き直してください。</div>`;
+  }
+}
+
+function renderPlan() {
+  if (!_planData) return;
+  const today = _nsFmt(new Date());
+  const month = document.getElementById('plan-month').value;
+  const showLeft = document.getElementById('plan-show-left').checked;
+  const all = _planPeople();
+  const rows = all.filter(p => !p.left).map(p => ({ p, s: _planStatus(p, today) }));
+  const tag = {
+    over: ['6か月超過', '#c62828', '#fdecea'], due: ['更新対象', '#b26a00', '#fff4e0'],
+    soon: ['来月更新', '#1a3a5c', '#e8f0fa'], none: ['本案の記録なし', '#555', '#eee'], trial: ['体験利用', '#2e7d32', '#e8f5e9'], ok: ['', '', ''],
+  };
+  const badge = l => tag[l][0] ? `<span style="font-size:11px;font-weight:700;color:${tag[l][1]};background:${tag[l][2]};padding:2px 8px;border-radius:10px;white-space:nowrap">${tag[l][0]}</span>` : '';
+  const item = ({ p, s }) => `
+    <button type="button" data-plan-id="${escHtml(p.id)}" onclick="openPlanPerson(this.dataset.planId)" style="display:block;width:100%;text-align:left;background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px;margin-top:6px;font:inherit;cursor:pointer">
+      <div style="display:flex;justify-content:space-between;gap:8px"><b>${escHtml(p.home)}　${escHtml(p.name)}</b>${badge(s.level)}</div>
+      <div style="font-size:12px;color:var(--text-muted);margin-top:4px">${s.level === 'trial' ? `${s.base ? `体験利用の本案 ${_planJp(s.base)}。` : ''}更新時期の対象外（本利用の本案を登録すると計算を始めます）` : s.base
+        ? `前回の本案 ${_planJp(s.base)} → 次回更新 <b>${_planJp(s.next).slice(0, 7)}</b>（6か月の期限 ${_planJp(s.limit)}）` : '本案の日を入力してください'}</div>
+      ${s.cur || s.level === 'due' || s.level === 'over' ? `<div style="font-size:12px;margin-top:2px">進み具合：${_planProgress(s.cur, today)}</div>` : ''}
+    </button>`;
+  const byDate = (a, b) => (a.s.next || '').localeCompare(b.s.next || '');
+  const due = rows.filter(r => r.s.level === 'over' || r.s.level === 'due').sort(byDate);
+  const picked = rows.filter(r => month && r.s.next.slice(0, 7) === month).sort(byDate);
+  const none = rows.filter(r => r.s.level === 'none');
+  const sec = (title, list, empty) => `<div class="card"><div class="card-title">${title}（${list.length}名）</div>${list.map(item).join('') || `<div style="font-size:13px;color:var(--text-muted)">${empty}</div>`}</div>`;
+  document.getElementById('plan-due').innerHTML =
+    sec('今、更新が必要な人', due, '該当者はいません') +
+    sec(`${month ? _planJp(month) : '選んだ月'} に更新時期が来る人`, picked, '該当者はいません') +
+    (none.length ? sec('本案の記録がない人', none, '') : '');
+
+  const homes = [...new Set(all.map(p => p.home))];
+  document.getElementById('plan-list').innerHTML = '<div class="card"><div class="card-title">全員の一覧</div>' + homes.map(h => {
+    const list = rows.filter(r => r.p.home === h);
+    const left = showLeft ? all.filter(p => p.left && p.home === h).map(p => ({ p, s: { ..._planStatus(p, today), level: 'ok', cur: null } })) : [];
+    return list.length + left.length ? `<div style="font-weight:700;margin-top:12px">${escHtml(h)}</div>` + list.map(item).join('') + left.map(item).join('') : '';
+  }).join('') + '</div>';
+}
+
+function openPlanPerson(id) {
+  const p = _planPeople().find(x => x.id === id);
+  if (!p) return;
+  _planOpenId = id;
+  document.getElementById('plan-edit-title').textContent = `${p.home}　${p.name}`;
+  document.getElementById('plan-edit-left').checked = !!p.left;
+  document.getElementById('plan-edit-rows').innerHTML = '';
+  const recs = p.records.length ? p.records : [{}];
+  recs.forEach(r => addPlanRow(r));
+  document.getElementById('plan-edit-modal').style.display = 'block';
+  document.body.style.overflow = 'hidden';
+}
+
+function addPlanRow(r = {}) {
+  const div = document.createElement('div');
+  div.className = 'plan-row';
+  div.style.cssText = 'border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px';
+  div.innerHTML = '<label style="font-size:12px;display:block;margin-bottom:6px">種別<select class="form-select" data-k="kind" style="margin:0">' +
+    ['本利用', '体験利用'].map(k => `<option${(_planTrial(r) ? '体験利用' : '本利用') === k ? ' selected' : ''}>${k}</option>`).join('') + '</select></label><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">' + PLAN_STEPS.map(([k, label]) =>
+    `<label style="font-size:12px">${label}<input type="date" class="form-input" data-k="${k}" value="${escHtml(r[k] || '')}" style="margin:0"></label>`).join('') +
+    '</div><button type="button" class="btn-icon" style="margin-top:4px" onclick="this.closest(\'.plan-row\').remove()">この回を削除</button>';
+  document.getElementById('plan-edit-rows').prepend(div); // 新しい回を上に
+}
+
+function closePlanPerson() {
+  document.getElementById('plan-edit-modal').style.display = 'none';
+  document.body.style.overflow = '';
+}
+
+const _planSort = recs => recs.filter(r => PLAN_STEPS.some(([k]) => r[k]))
+  .sort((a, b) => (a.final || a.meet || a.draft || a.mon).localeCompare(b.final || b.meet || b.draft || b.mon));
+
+// 入力ミスらしい日付を知らせる（保存は止めない）
+function _planWarnings(records) {
+  const w = [];
+  for (const r of records) {
+    const ds = PLAN_STEPS.filter(([k]) => r[k]).map(([k, label]) => [label, r[k]]);
+    for (let i = 1; i < ds.length; i++) if (ds[i][1] < ds[i - 1][1])
+      w.push(`${ds[i][0]}（${_planJp(ds[i][1])}）が、${ds[i - 1][0]}（${_planJp(ds[i - 1][1])}）より前になっています`);
+  }
+  return w;
+}
+
+async function savePlanPerson() {
+  const p = _planPeople().find(x => x.id === _planOpenId);
+  if (!p) return;
+  const records = _planSort([...document.querySelectorAll('#plan-edit-rows .plan-row')].map(div =>
+    Object.fromEntries([...div.querySelectorAll('input, select')].map(i => [i.dataset.k, i.value || '']))));
+  const w = _planWarnings(records);
+  if (w.length && !confirm('日付の順番を確認してください。\n\n' + w.join('\n') + '\n\nこのまま保存しますか？')) return;
+  const left = document.getElementById('plan-edit-left').checked;
+  const btn = document.getElementById('plan-edit-save');
+  btn.disabled = true;
+  try {
+    await _planUpdate(d => {
+      let t = d.people.find(x => x.id === p.id) || d.people.find(x => _planNorm(x.name) === _planNorm(p.name));
+      if (!t) { t = { id: _planNewId(), home: p.home, name: p.name }; d.people.push(t); }
+      t.left = left; t.records = records;
+    });
+    closePlanPerson(); renderPlan();
+    showToast('保存しました', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
+  finally { btn.disabled = false; }
+}
+
+// Excelの A〜F列（住居名・氏名・モニタリング・原案・会議・本案）を貼り付けて取り込む
+function _planParsePaste(text) {
+  const people = [], bad = [];
+  let cur = null;
+  const toDate = (v, n) => {
+    const s = String(v || '').normalize('NFKC').trim();
+    if (!s) return '';
+    const m = s.match(/^(20\d{2})[\/\-.年](\d{1,2})[\/\-.月](\d{1,2})日?$/);
+    const d = m && new Date(+m[1], m[2] - 1, +m[3]);
+    if (!d || d.getMonth() !== m[2] - 1) { bad.push(`${n}行目「${s.slice(0, 20)}」`); return ''; }
+    return _nsFmt(d);
+  };
+  String(text).replace(/\r/g, '').split('\n').forEach((line, i) => {
+    const c = line.split('\t').map(x => x.trim());
+    if (c[0] === '住居名' || c[1] === '氏名') { cur = null; return; }
+    if (c[1]) { cur = { home: c[0] || '', name: c[1], records: [] }; people.push(cur); }
+    if (!cur) return;
+    const r = {};
+    PLAN_STEPS.forEach(([k], j) => { r[k] = toDate(c[j + 2], i + 1); });
+    if (PLAN_STEPS.some(([k]) => r[k])) cur.records.push(r);
+  });
+  people.forEach(p => { p.records = _planSort(p.records); p.left = p.home.includes('退去'); });
+  return { people, bad };
+}
+
+async function importPlanPaste() {
+  const { people, bad } = _planParsePaste(document.getElementById('plan-paste').value);
+  if (!people.length) { showToast('取り込める行がありません。住居名から本案までの6列をコピーしてください', 'error'); return; }
+  const names = people.map(p => _planNorm(p.name));
+  const dup = names.filter((n, i) => names.indexOf(n) !== i);
+  if (dup.length) { showToast('同じ氏名が2回あります：' + [...new Set(dup)].join('、'), 'error'); return; }
+  const warn = people.flatMap(p => _planWarnings(p.records).map(x => `${p.name}：${x}`));
+  const n = people.reduce((a, p) => a + p.records.length, 0);
+  if (!confirm(`${people.length}名・${n}回分を取り込みます。すでに記録がある人は、貼り付けた内容に置き換わります。` +
+    (bad.length ? `\n\n日付として読めず、空欄にするもの：\n${bad.join('\n')}` : '') +
+    (warn.length ? `\n\n日付の順番の確認が必要なもの：\n${warn.join('\n')}` : '') + '\n\n取り込みますか？')) return;
+  try {
+    await _planUpdate(d => {
+      for (const p of people) {
+        const t = d.people.find(x => _planNorm(x.name) === _planNorm(p.name));
+        // Excelに種別の列はないため、同じ日付の回がすでにあれば、登録済みの種別を引き継ぐ
+        if (t) for (const r of p.records) {
+          const old = t.records.find(o => PLAN_STEPS.every(([k]) => (o[k] || '') === (r[k] || '')));
+          if (old && old.kind) r.kind = old.kind;
+        }
+        if (t) Object.assign(t, p); else d.people.push({ id: _planNewId(), ...p });
+      }
+    });
+    document.getElementById('plan-paste').value = '';
+    renderPlan();
+    showToast(`${people.length}名を取り込みました`, 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 // ==============================

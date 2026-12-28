@@ -1562,7 +1562,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-2';
+const APP_VERSION = 'v2026.12.28-3';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -9807,7 +9807,7 @@ function setNsMode(mode) {
   document.getElementById('ns-status').textContent = mine
     ? '自分が書いた日報とLINE WORKSの投稿から、申し送り文を作ります。名前と勤務を確認して「要約を作成」を押してください。1回約1円です。'
     : '7日間の日報とLINE WORKSを読み込んで要約しています。1回約3円です。';
-  document.getElementById('ns-copy').textContent = mine ? 'コピーしてLINE WORKSに貼り付け' : 'コピー';
+  document.getElementById('ns-copy').textContent = mine ? '要約をコピー' : 'コピー';
 }
 
 function openNightSummary(homeFilter, mode) {
@@ -10651,7 +10651,7 @@ function mvCompare() {
       <p style="font-size:11px;color:#aaa;margin:0;text-align:center">※ 押すたびにAPI費用が発生します。連続で押さないでください。</p>
       <div id="ns-status" style="font-size:12px;color:var(--text-muted)"></div>
       <textarea id="ns-text" style="width:100%;min-height:320px;font-size:15px;line-height:1.7;padding:10px;border:1px solid #ccc;border-radius:8px;box-sizing:border-box" placeholder="ここに要約が表示されます。必要に応じて直接修正できます。"></textarea>
-      <button class="btn btn-primary" id="ns-copy" onclick="copyNightSummary()" disabled style="font-size:15px;font-weight:700">コピーしてLINE WORKSに貼り付け</button>
+      <button class="btn btn-primary" id="ns-copy" onclick="copyNightSummary()" disabled style="font-size:15px;font-weight:700">要約をコピー</button>
     </div>
   </div>
 </div>

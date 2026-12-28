@@ -1572,7 +1572,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-4';
+const APP_VERSION = 'v2026.12.28-5';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -9368,7 +9368,7 @@ function _leaderRole(sender) {
 }
 
 async function saveLeaders() {
-  if (!(await _requireSecurityPass('指示を出す人の変更'))) return;
+  if (sessionStorage.getItem('admin_unlocked') !== '1') { showToast('管理者PINの入力が必要です', 'error'); return; }
   const data = { leaders: _parseLeaders(document.getElementById('settings-leaders').value) };
   localStorage.setItem(LEADERS_KEY, JSON.stringify(data));
   const ok = await _saveJsonToCloud(LEADERS_FILE, data);

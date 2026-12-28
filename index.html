@@ -863,7 +863,10 @@
     </div>
 
     <div class="card" style="margin-top:0">
-      <button class="btn btn-secondary" style="width:100%;font-size:12px;color:#888" onclick="showAiSummary(state.selectedHome)">AI要約（直近2週間）</button>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-secondary" style="flex:1;font-size:13px;font-weight:700" onclick="openNightSummary(state.selectedHome,'2w')">出勤時：1週間の申し送りを読む</button>
+        <button class="btn btn-secondary" style="flex:1;font-size:13px;font-weight:700" onclick="openNightSummary(state.selectedHome,'mine')">退勤時：自分の申し送り文を作る</button>
+      </div>
       <p style="font-size:11px;color:#aaa;margin:8px 0 0;text-align:center">※ クリックするたびにAPI費用が発生します。連続クリックにご注意ください。</p>
     </div>
 
@@ -1075,7 +1078,10 @@
         <button class="btn btn-secondary" id="btn-print" style="flex:1;min-width:120px;display:none" onclick="printResults()">印刷する</button>
       </div>
       <div style="margin-top:10px">
-        <button class="btn btn-secondary" style="width:100%;font-size:14px" onclick="showAiSummary(document.getElementById('viewer-home').value)">AI要約（直近2週間）</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-secondary" style="flex:1;font-size:13px;font-weight:700" onclick="openNightSummary(document.getElementById('viewer-home').value,'2w')">出勤時：1週間の申し送りを読む</button>
+          <button class="btn btn-secondary" style="flex:1;font-size:13px;font-weight:700" onclick="openNightSummary(document.getElementById('viewer-home').value,'mine')">退勤時：自分の申し送り文を作る</button>
+        </div>
         <p style="font-size:11px;color:#aaa;margin:6px 0 0;text-align:center">※ クリックするたびにAPI費用が発生します。連続クリックにご注意ください。</p>
       </div>
     </div>
@@ -1556,7 +1562,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-1';
+const APP_VERSION = 'v2026.12.28-2';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -9436,6 +9442,96 @@ function _mdToHtml(text) {
   return out.join('');
 }
 
+// ==============================
+// LINE WORKS申し送り（SharePointリスト LW_Messages）の読み込み
+// Azure Functions のBotが保存したトーク内容を、要約の材料として取り込む
+// 取得できなくても日報の要約は続ける（空配列を返す）
+// ==============================
+const LW_SITE_PATH = 'enjyoint.sharepoint.com:/';
+const LW_LIST_NAME = 'LW_Messages';
+let _lwListCache = null; // { siteId, listId }
+
+function _lwNormHome(s) {
+  // NFKCで「Ⅱ」→「II」、全角英数→半角にそろえてから比べる
+  return String(s || '').normalize('NFKC').replace(/\s/g, '').replace(/(GH|グループホーム|住居|ホーム)/g, '').replace(/II$/, '2');
+}
+
+// 投稿の住居名が、アプリのどの住居を指すかを1つに決める。
+// 単純な部分一致では「下豊岡」に「下豊岡Ⅱ」の投稿が混ざるため、最も近い1住居だけを選ぶ
+function _lwMatchHome(houseName, homes) {
+  const h = _lwNormHome(houseName);
+  if (!h) return '';
+  const num = s => (s.match(/\d+$/) || [''])[0];
+  const cands = [...new Set(homes.map(_lwNormHome))].filter(n => n && num(n) === num(h));
+  if (cands.includes(h)) return h;
+  const inner = cands.filter(n => h.includes(n)).sort((a, b) => b.length - a.length);
+  if (inner.length) return inner[0];
+  const outer = cands.filter(n => n.includes(h));
+  return outer.length === 1 ? outer[0] : ''; // 候補が複数なら混入を避けて使わない
+}
+
+async function _fetchLwMessages(home, fromIso, toIso) {
+  try {
+    const token = await getToken();
+    if (!token) return { items: [], error: 'ログインが必要です' };
+    const g = async (url) => {
+      const r = await fetch(url.startsWith('http') ? url : 'https://graph.microsoft.com/v1.0' + url, {
+        headers: { Authorization: 'Bearer ' + token, Prefer: 'HonorNonIndexedQueriesWarningMayFailRandomly' },
+      });
+      if (!r.ok) throw new Error('LINE WORKS記録の取得に失敗（' + r.status + '）');
+      return r.json();
+    };
+    if (!_lwListCache) {
+      const site = await g('/sites/' + LW_SITE_PATH);
+      const lists = (await g('/sites/' + site.id + '/lists?$select=id,name,displayName')).value;
+      const l = lists.find(x => x.name === LW_LIST_NAME || x.displayName === LW_LIST_NAME);
+      if (!l) return { items: [], error: 'LW_Messagesリストが見つかりません' };
+      _lwListCache = { siteId: site.id, listId: l.id };
+    }
+    const filter = encodeURIComponent(`fields/PostedAt ge '${fromIso}' and fields/PostedAt le '${toIso}'`);
+    let next = `/sites/${_lwListCache.siteId}/lists/${_lwListCache.listId}/items?$expand=fields($select=HouseName,SenderName,MessageText,PostedAt)&$top=999&$filter=${filter}`;
+    const all = [];
+    let pages = 0;
+    while (next && pages++ < 20) {
+      const r = await g(next);
+      all.push(...r.value.map(i => i.fields || {}));
+      next = r['@odata.nextLink'] || null;
+    }
+    const target = _lwNormHome(home);
+    const homeNames = [home, ...getSettings().homes.map(h => h.name)];
+    const items = all
+      .filter(f => target && _lwMatchHome(f.HouseName, homeNames) === target)
+      .filter(f => !String(f.MessageText || '').startsWith('【')) // Botが送った要約は除く
+      .sort((a, b) => String(a.PostedAt).localeCompare(String(b.PostedAt)));
+    return { items, error: '' };
+  } catch (e) {
+    return { items: [], error: e.message };
+  }
+}
+
+function _formatLwForAi(items, maxChars = 30000) {
+  const lines = [];
+  let total = 0;
+  for (const f of items) {
+    const d = new Date(f.PostedAt);
+    const t = `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+    const msg = String(f.MessageText || '').replace(/\s+/g, ' ').slice(0, 500);
+    const line = `[${t} ${f.SenderName || '不明'}] ${msg}`;
+    total += line.length;
+    if (total > maxChars) { lines.push('（以降は長いため省略）'); break; }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+// 日付文字列（YYYY-MM-DD）の範囲を、日本時間の0:00〜23:59のISO文字列にする
+function _lwRangeIso(fromDate, toDate) {
+  return {
+    fromIso: new Date(fromDate + 'T00:00:00+09:00').toISOString(),
+    toIso: new Date(toDate + 'T23:59:59+09:00').toISOString(),
+  };
+}
+
 async function showAiSummary(homeFilter) {
   const apiKey = localStorage.getItem('nippou_claude_apikey') || '';
   if (!apiKey) {
@@ -9476,7 +9572,8 @@ async function showAiSummary(homeFilter) {
   contentEl.innerHTML = '<div style="text-align:center;padding:40px;color:var(--text-muted)">データを読み込み中...</div>';
 
   try {
-    const allRows = await readExcelAllRows();
+    const { fromIso, toIso } = _lwRangeIso(from, to);
+    const [allRows, lw] = await Promise.all([readExcelAllRows(), _fetchLwMessages(home, fromIso, toIso)]);
     const rows = allRows.filter(r => {
       const d = _toDateStr(r.values[VH['報告日']]);
       if (!d || d < from || d > to) return false;
@@ -9484,22 +9581,35 @@ async function showAiSummary(homeFilter) {
       return true;
     });
 
-    if (!rows.length) {
-      contentEl.innerHTML = `<div style="text-align:center;padding:40px;color:var(--text-muted)">直近2週間（${from}〜${to}）に該当するデータがありません</div>`;
+    if (!rows.length && !lw.items.length) {
+      contentEl.innerHTML = `<div style="text-align:center;padding:40px;color:var(--text-muted)">直近2週間（${from}〜${to}）に該当する日報・LINE WORKSの記録がありません</div>`;
       return;
     }
 
-    contentEl.innerHTML = '<div style="text-align:center;padding:40px;color:var(--text-muted)">AI要約を生成中...</div>';
+    const lwNote = lw.error
+      ? `<div style="font-size:11px;color:#b26a00;margin-bottom:8px">※LINE WORKSの記録は取り込めませんでした（${escHtml(lw.error)}）。日報のみで要約しています。</div>`
+      : `<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px">日報${rows.length}件・LINE WORKS ${lw.items.length}件をもとに要約しています。</div>`;
+    contentEl.innerHTML = lwNote + '<div style="text-align:center;padding:40px;color:var(--text-muted)">AI要約を生成中...</div>';
 
-    const recordText = _formatRowsForAi(rows);
+    const recordText = rows.length ? _formatRowsForAi(rows) : '（この期間の日報はありません）';
+    const lwText = lw.items.length ? _formatLwForAi(lw.items) : '（この期間のLINE WORKSの記録はありません）';
     const prompt = `あなたは障害者グループホームの管理者・サービス管理責任者を支援するAIアシスタントです。
-以下は${from}〜${to}の支援記録データです。
+以下は ${home} の ${from}〜${to} の記録です。
 
+＜電子日報（支援記録）＞
 ${recordText}
 
-上記の支援記録を以下の2点のみでまとめてください：
+＜LINE WORKS（職員間の申し送り・連絡）＞
+${lwText}
+
+日報とLINE WORKSの両方を踏まえて、以下の2点のみでまとめてください：
 1. 利用者ごとの体調・支援状況の要点
 2. 異常報告・特記事項のまとめ（「項目」「内容」の2列Markdownテーブルで記述。リスク区分などの追加列は不要）
+
+注意：
+- LINE WORKSにしか書かれていない重要な出来事（受診・服薬変更・トラブル・家族連絡など）は、その旨が分かるように「（LINE WORKS）」と添える
+- 日報とLINE WORKSで内容が食い違う場合は、両方を併記する
+- 書かれていないことは推測で補わない
 
 障害者支援の専門用語を適切に使いながら、管理者が把握すべき要点を簡潔に日本語でまとめてください。`;
 
@@ -9525,7 +9635,7 @@ ${recordText}
       throw new Error(msg);
     }
 
-    contentEl.innerHTML = '';
+    contentEl.innerHTML = lwNote;
     let accumulated = '';
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -9545,7 +9655,7 @@ ${recordText}
           const ev = JSON.parse(data);
           if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
             accumulated += ev.delta.text;
-            contentEl.innerHTML = _mdToHtml(accumulated);
+            contentEl.innerHTML = lwNote + _mdToHtml(accumulated);
           }
         } catch {}
       }
@@ -9559,6 +9669,338 @@ ${recordText}
   }
 }
 
+
+// 直近1週間の要約（日報＋LINE WORKS）。結果は同じテキスト欄に出し、コピーできる
+async function runTwoWeekSummary() {
+  const apiKey = localStorage.getItem('nippou_claude_apikey') || '';
+  if (!apiKey) { showToast('設定画面でClaude APIキーを登録してください', 'error'); return; }
+  if (!state.excelFileId) { showToast('Excelファイルに接続されていません', 'error'); return; }
+  const btn = document.getElementById('ns-run');
+  const statusEl = document.getElementById('ns-status');
+  const textEl = document.getElementById('ns-text');
+  const copyBtn = document.getElementById('ns-copy');
+  const to = document.getElementById('ns-date').value;
+  if (!to) { showToast('最終日を選んでください', 'error'); return; }
+  const td = new Date(to + 'T00:00:00');
+  const fd = new Date(td); fd.setDate(td.getDate() - 6);
+  const from = _nsFmt(fd);
+  const label = `${fd.getMonth()+1}/${fd.getDate()}〜${td.getMonth()+1}/${td.getDate()}`;
+
+  btn.disabled = true; copyBtn.disabled = true; textEl.value = '';
+  statusEl.textContent = 'データを読み込み中...';
+  try {
+    const { fromIso, toIso } = _lwRangeIso(from, to);
+    const [allRows, lw] = await Promise.all([readExcelAllRows(), _fetchLwMessages(_nsHome, fromIso, toIso)]);
+    const rows = allRows.filter(r => {
+      const d = _toDateStr(r.values[VH['報告日']]);
+      return d && d >= from && d <= to && r.values[VH['ホーム名']] === _nsHome;
+    });
+    if (!rows.length && !lw.items.length) {
+      statusEl.textContent = `${label}（${_nsHome}）の日報・LINE WORKSの記録が見つかりません。`;
+      return;
+    }
+    const lwInfo = lw.error ? '（LINE WORKSは取り込めませんでした：' + lw.error + '）' : `・LINE WORKS ${lw.items.length}件`;
+    statusEl.textContent = `日報${rows.length}件${lwInfo}を要約中...`;
+
+    const prompt = `あなたは障害者グループホームの管理者・サービス管理責任者を支援するアシスタントです。
+以下は ${_nsHome} の ${label}（7日間）の記録です。
+
+＜電子日報（支援記録）＞
+${rows.length ? _formatRowsForAi(rows) : '（この期間の日報はありません）'}
+
+＜LINE WORKS（職員間の申し送り・連絡）＞
+${lw.items.length ? _formatLwForAi(lw.items) : '（この期間のLINE WORKSの記録はありません）'}
+
+日報とLINE WORKSの両方を踏まえて、管理者が把握すべき要点をまとめてください。
+
+条件:
+- 画面のテキスト欄に表示するため、#、**、表、コードブロックは使わない。見出しは【】、箇条書きは「・」
+- 次の形で書く
+
+【1週間のまとめ】${_nsHome} ${label}
+
+■利用者ごとの体調・支援状況
+・（利用者名）：要点を2〜3行
+（記録にある利用者を全員）
+
+■異常報告・特記事項
+・（日付）項目：内容
+
+■今後の対応・要観察
+・継続して見るべきこと。特になければ「特になし」
+
+- LINE WORKSにしか書かれていない重要な出来事（受診・服薬変更・トラブル・家族連絡など）には「（LINE WORKS）」と添える
+- 日報とLINE WORKSで内容が食い違う場合は、両方を併記する
+- 書かれていないことは推測で補わない
+- 障害者支援の専門用語を適切に使い、簡潔な日本語で`;
+
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5',
+        max_tokens: 2500,
+        stream: true,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) {
+      let msg = `APIエラー: ${res.status}`;
+      try { const j = await res.json(); msg = j.error?.message || msg; } catch {}
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '', acc = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        try {
+          const e = JSON.parse(line.slice(6).trim());
+          if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+            acc += e.delta.text;
+            textEl.value = acc;
+          }
+        } catch {}
+      }
+    }
+    if (!acc.trim()) { statusEl.textContent = '要約を作成できませんでした。もう一度お試しください。'; return; }
+    statusEl.textContent = `作成しました（日報${rows.length}件／LINE WORKS ${lw.items.length}件${lw.error ? '・取り込み失敗' : ''}）。`;
+    copyBtn.disabled = false;
+  } catch (e) {
+    statusEl.textContent = 'エラー: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ==============================
+// 夜勤の要約（LINE WORKS共有用）
+// 前日「夜間」＋当日「早朝」の記録を、住居ごとに要約してコピーできる形で表示する
+// ==============================
+let _nsHome = '';
+
+function _nsFmt(d) {
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
+let _nsMode = 'mine';
+
+function _nsNorm(n) { return String(n || '').replace(/[\s　]/g, ''); }
+
+function setNsMode(mode) {
+  _nsMode = mode;
+  const mine = mode === 'mine';
+  document.getElementById('ns-mine-opts').style.display = mine ? 'flex' : 'none';
+  document.getElementById('ns-date-label').textContent = mine ? '退勤する日' : '最終日（この日までの7日間を読みます）';
+  document.getElementById('ns-title').textContent = (mine ? '退勤時の申し送り文 ' : '出勤時：1週間の申し送り ') + _nsHome;
+  document.getElementById('ns-status').textContent = mine
+    ? '自分が書いた日報とLINE WORKSの投稿から、申し送り文を作ります。名前と勤務を確認して「要約を作成」を押してください。1回約1円です。'
+    : '7日間の日報とLINE WORKSを読み込んで要約しています。1回約3円です。';
+  document.getElementById('ns-copy').textContent = mine ? 'コピーしてLINE WORKSに貼り付け' : 'コピー';
+}
+
+function openNightSummary(homeFilter, mode) {
+  const home = homeFilter || (() => {
+    const { homes } = getSettings();
+    return homes.find(h => h.name)?.name || '';
+  })();
+  if (!home) { showToast('住居が設定されていません', 'error'); return; }
+  _nsHome = home;
+  // 職員名の候補は入力画面の「担当職員名」と同じもの。現在選ばれている人を初期値にする
+  const src = document.getElementById('input-staff-name');
+  const sel = document.getElementById('ns-staff');
+  sel.innerHTML = '';
+  if (src) {
+    for (const o of src.options) {
+      if (!o.value) continue;
+      const op = document.createElement('option');
+      op.value = o.value; op.textContent = o.textContent;
+      sel.appendChild(op);
+    }
+    if (src.value) sel.value = src.value;
+  }
+  document.getElementById('ns-shift').value = new Date().getHours() < 13 ? 'night' : 'day';
+  document.getElementById('ns-date').value = _nsFmt(new Date());
+  document.getElementById('ns-text').value = '';
+  document.getElementById('ns-copy').disabled = true;
+  setNsMode(mode || 'mine');
+  document.getElementById('night-summary-modal').style.display = 'block';
+  document.body.style.overflow = 'hidden';
+  // 出勤時はボタン1つで要約まで進める
+  if (_nsMode === '2w') runTwoWeekSummary();
+}
+
+function closeNightSummary() {
+  document.getElementById('night-summary-modal').style.display = 'none';
+  document.body.style.overflow = '';
+}
+
+async function copyNightSummary() {
+  const text = document.getElementById('ns-text').value;
+  if (!text.trim()) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.getElementById('ns-text');
+    ta.focus(); ta.select();
+    document.execCommand('copy');
+  }
+  showToast(_nsMode === 'mine' ? 'コピーしました。LINE WORKSのトークに貼り付けてください' : 'コピーしました', 'success');
+}
+
+async function runNightSummary() {
+  if (_nsMode === '2w') return runTwoWeekSummary();
+  const apiKey = localStorage.getItem('nippou_claude_apikey') || '';
+  if (!apiKey) { showToast('設定画面でClaude APIキーを登録してください', 'error'); return; }
+  if (!state.excelFileId) { showToast('Excelファイルに接続されていません', 'error'); return; }
+  const btn = document.getElementById('ns-run');
+  const statusEl = document.getElementById('ns-status');
+  const textEl = document.getElementById('ns-text');
+  const copyBtn = document.getElementById('ns-copy');
+  const staffName = document.getElementById('ns-staff').value;
+  const shift = document.getElementById('ns-shift').value;
+  const day = document.getElementById('ns-date').value;
+  if (!staffName) { showToast('自分の名前を選んでください', 'error'); return; }
+  if (!day) { showToast('退勤する日を選んでください', 'error'); return; }
+  const dd = new Date(day + 'T00:00:00');
+  const pv = new Date(dd); pv.setDate(dd.getDate() - 1);
+  const prev = _nsFmt(pv);
+  const isNight = shift === 'night';
+  const label = isNight
+    ? `${pv.getMonth()+1}/${pv.getDate()}夜〜${dd.getMonth()+1}/${dd.getDate()}朝（夜勤）`
+    : `${dd.getMonth()+1}/${dd.getDate()}（日中）`;
+  // LINE WORKSの対象時間：夜勤＝前日17時〜当日10時、日中＝当日7時〜20時
+  const lwFrom = new Date((isNight ? prev + 'T17:00:00' : day + 'T07:00:00') + '+09:00').toISOString();
+  const lwTo = new Date((isNight ? day + 'T10:00:00' : day + 'T20:00:00') + '+09:00').toISOString();
+
+  btn.disabled = true; copyBtn.disabled = true; textEl.value = '';
+  statusEl.textContent = 'データを読み込み中...';
+  try {
+    const [allRows, lw] = await Promise.all([readExcelAllRows(), _fetchLwMessages(_nsHome, lwFrom, lwTo)]);
+    const me = _nsNorm(staffName);
+    const inShift = allRows.filter(r => {
+      const v = r.values;
+      if (v[VH['ホーム名']] !== _nsHome) return false;
+      const d = _toDateStr(v[VH['報告日']]);
+      const slot = String(v[VH['時間帯']] || '');
+      return isNight ? ((d === prev && slot === '夜間') || (d === day && slot === '早朝')) : (d === day && slot === '日中');
+    });
+    let rows = inShift.filter(r => _nsNorm(r.values[VH['担当職員名']]) === me);
+    const notes = [];
+    if (!rows.length && inShift.length) { rows = inShift; notes.push('自分の名前の日報が無いため、同じ時間帯の日報をすべて使いました'); }
+
+    // LINE WORKSは送信者名で自分の投稿を探す（名前が取れていない場合は住居の投稿すべて）
+    const surname = me.slice(0, 2);
+    let lwItems = lw.items.filter(f => {
+      const n = _nsNorm(f.SenderName);
+      return n && (n === me || n.includes(me) || me.includes(n) || (surname.length === 2 && n.startsWith(surname)));
+    });
+    if (!lwItems.length && lw.items.length) { lwItems = lw.items; notes.push('送信者名で絞り込めないため、この時間帯のLINE WORKSの投稿をすべて使いました'); }
+
+    if (!rows.length && !lwItems.length) {
+      statusEl.textContent = `${label}（${_nsHome}）の日報・LINE WORKSの記録が見つかりません。名前・勤務・日付を確認してください。`;
+      return;
+    }
+    const residents = [...new Set(rows.map(r => r.values[VH['利用者名']]).filter(Boolean))];
+    const lwInfo = lw.error ? '（LINE WORKSは取り込めませんでした：' + lw.error + '）' : `・LINE WORKS ${lwItems.length}件`;
+    statusEl.textContent = `日報${rows.length}件${lwInfo}を要約中...`;
+
+    const prompt = `あなたは障害者グループホームの職員の申し送りを手伝うアシスタントです。
+${staffName} さんが ${_nsHome} の ${label} の勤務を終えて退勤します。
+以下は、この勤務中に ${staffName} さんが書いた記録です。
+
+＜電子日報（支援記録）＞
+${rows.length ? _formatRowsForAi(rows) : '（この勤務の日報はありません）'}
+
+＜LINE WORKS（この勤務中の投稿）＞
+${lwItems.length ? _formatLwForAi(lwItems, 12000) : '（この勤務中のLINE WORKSの投稿はありません）'}
+
+この記録をもとに、${staffName} さんが次の勤務者へLINE WORKSで送る申し送り文を作ってください。
+
+条件:
+- LINE WORKSはMarkdownを表示できないため、#、**、表、コードブロックは使わない
+- 見出しは【】、箇条書きは「・」を使う
+- 次の形で、全体で400字程度におさめる
+
+【申し送り】${_nsHome} ${label}
+担当：${staffName}
+
+■全体
+・勤務中の全体の様子を1〜2行
+
+■利用者ごと
+・（利用者名）：体調・様子・対応したことを1〜2行
+（記録にある利用者を全員）
+
+■次の勤務者へ（要対応・要観察）
+・服薬・受診・体調の変化・連絡事項など、引き継ぐべきこと
+・特になければ「特になし」
+
+- 日報とLINE WORKSで同じ出来事が重なる場合は、1つにまとめる
+- 記録に書かれていないことは推測で足さない
+- 「〜でした」「〜をお願いします」の簡潔な丁寧語で`;
+
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5',
+        max_tokens: 1500,
+        stream: true,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) {
+      let msg = `APIエラー: ${res.status}`;
+      try { const j = await res.json(); msg = j.error?.message || msg; } catch {}
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '', acc = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        try {
+          const e = JSON.parse(line.slice(6).trim());
+          if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+            acc += e.delta.text;
+            textEl.value = acc;
+          }
+        } catch {}
+      }
+    }
+    if (!acc.trim()) { statusEl.textContent = '要約を作成できませんでした。もう一度お試しください。'; return; }
+    statusEl.textContent = `作成しました（日報${rows.length}件／利用者${residents.length}名／LINE WORKS ${lwItems.length}件${lw.error ? '・取り込み失敗' : ''}）。` +
+      (notes.length ? '※' + notes.join('。') + '。' : '') + '内容を確認・修正してからコピーしてください。';
+    copyBtn.disabled = false;
+  } catch (e) {
+    statusEl.textContent = 'エラー: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 // ==============================
 // 食数表 紙照合（PDF/画像 × 日報データ）
@@ -10185,6 +10627,34 @@ function mvCompare() {
 }
 
 </script>
+
+<!-- 夜勤の要約モーダル（LINE WORKS共有用） -->
+<div id="night-summary-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9998;overflow-y:auto">
+  <div style="background:#fff;min-height:100%;display:flex;flex-direction:column">
+    <div style="position:sticky;top:0;background:var(--primary);color:#fff;padding:14px 16px;display:flex;align-items:center;justify-content:space-between;z-index:1">
+      <span id="ns-title" style="font-size:16px;font-weight:700">AI要約</span>
+      <button onclick="closeNightSummary()" style="background:none;border:none;color:#fff;font-size:26px;cursor:pointer;line-height:1;padding:0 2px">×</button>
+    </div>
+    <div style="padding:16px;display:flex;flex-direction:column;gap:10px;flex:1">
+      <div id="ns-mine-opts" style="display:flex;flex-direction:column;gap:10px">
+        <label for="ns-staff" style="font-size:13px;font-weight:700">自分の名前</label>
+        <select id="ns-staff" class="form-select" style="font-size:16px"></select>
+        <label for="ns-shift" style="font-size:13px;font-weight:700">勤務</label>
+        <select id="ns-shift" class="form-select" style="font-size:16px">
+          <option value="night">夜勤（前日の夜〜今朝）</option>
+          <option value="day">日中（今日の朝〜夕方）</option>
+        </select>
+      </div>
+      <label id="ns-date-label" for="ns-date" style="font-size:13px;font-weight:700">退勤する日</label>
+      <input type="date" id="ns-date" class="form-input" style="font-size:16px">
+      <button class="btn btn-primary" id="ns-run" onclick="runNightSummary()" style="font-size:15px;font-weight:700">要約を作成</button>
+      <p style="font-size:11px;color:#aaa;margin:0;text-align:center">※ 押すたびにAPI費用が発生します。連続で押さないでください。</p>
+      <div id="ns-status" style="font-size:12px;color:var(--text-muted)"></div>
+      <textarea id="ns-text" style="width:100%;min-height:320px;font-size:15px;line-height:1.7;padding:10px;border:1px solid #ccc;border-radius:8px;box-sizing:border-box" placeholder="ここに要約が表示されます。必要に応じて直接修正できます。"></textarea>
+      <button class="btn btn-primary" id="ns-copy" onclick="copyNightSummary()" disabled style="font-size:15px;font-weight:700">コピーしてLINE WORKSに貼り付け</button>
+    </div>
+  </div>
+</div>
 
 <!-- AI要約モーダル -->
 <div id="ai-summary-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9998;overflow-y:auto">

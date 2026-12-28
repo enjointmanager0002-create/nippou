@@ -999,6 +999,16 @@
     </div>
 
     <div class="card">
+      <div class="card-title">AI要約：指示を出す人</div>
+      <p style="font-size:12px;color:#888;margin:0 0 10px">LINE WORKSの投稿のうち、この人たちからの依頼を「指示」として要約に載せます。同じ名字の職員がいる場合はフルネームで入力してください</p>
+      <div class="form-group" style="margin:0 0 10px">
+        <label class="form-label">名前（役職）を「、」で区切る</label>
+        <input type="text" id="settings-leaders" class="form-input" placeholder="例：山田（管理者）、佐藤（代表）" autocomplete="off" style="margin:0">
+      </div>
+      <button class="btn btn-secondary" style="font-size:13px" onclick="saveLeaders()">指示を出す人を保存</button>
+    </div>
+
+    <div class="card">
       <div class="card-title">Claude API設定</div>
       <p style="font-size:12px;color:#888;margin:0 0 10px">閲覧画面のAI要約機能を使うにはAPIキーを登録してください</p>
       <div class="form-group" style="margin:0 0 10px">
@@ -1562,7 +1572,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-3';
+const APP_VERSION = 'v2026.12.28-4';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -1824,6 +1834,7 @@ async function afterLogin() {
     _loadJsonToLocalStorage('請求書入居者.json', INV_RES_KEY).catch(() => {});
     _loadJsonToLocalStorage('請求書設定.json', INV_SET_KEY).catch(() => {});
     _loadJsonToLocalStorage('光熱費.json', UTIL_KEY).catch(() => {});
+    _loadJsonToLocalStorage(LEADERS_FILE, LEADERS_KEY).catch(() => {});
     // 設定のクラウド同期はバックグラウンドで実行（タイムアウトしてもUI表示を妨げない）
     loadSettingsFromCloud().then(() => {
       loadSettings();
@@ -3645,6 +3656,8 @@ function showScreen(name) {
     updateExcelStatus(state.excelFileId ? '接続済み' : '未接続');
     const keyEl = document.getElementById('settings-claude-apikey');
     if (keyEl) keyEl.value = localStorage.getItem('nippou_claude_apikey') || '';
+    const ldEl = document.getElementById('settings-leaders');
+    if (ldEl) ldEl.value = _getLeaders().map(l => `${l.name}（${l.role}）`).join('、');
   }
 }
 
@@ -9329,6 +9342,39 @@ async function saveClaudeApiKey() {
   }
 }
 
+// 指示を出す人（管理者・代表）。公開コードに名前を書かないよう、SharePointの別ファイルに保存する
+const LEADERS_KEY = 'nippou_leaders';
+const LEADERS_FILE = '要約設定.json';
+
+function _parseLeaders(text) {
+  return String(text || '').split(/[、,，\n]/).map(s => s.trim()).filter(Boolean).map(s => {
+    const m = s.match(/^(.+?)\s*[（(](.+?)[）)]$/);
+    return m ? { name: m[1].trim(), role: m[2].trim() } : { name: s, role: '管理者' };
+  });
+}
+
+function _getLeaders() {
+  try {
+    const l = JSON.parse(localStorage.getItem(LEADERS_KEY) || '{}').leaders;
+    return Array.isArray(l) ? l.filter(x => x && x.name && x.role) : [];
+  } catch { return []; }
+}
+
+// 送信者名が、登録した人の名前（名字だけでも可）で始まれば役職を返す
+function _leaderRole(sender) {
+  const norm = s => String(s || '').normalize('NFKC').replace(/\s/g, '');
+  const n = norm(sender);
+  return _getLeaders().find(l => norm(l.name) && n.startsWith(norm(l.name)))?.role || '';
+}
+
+async function saveLeaders() {
+  if (!(await _requireSecurityPass('指示を出す人の変更'))) return;
+  const data = { leaders: _parseLeaders(document.getElementById('settings-leaders').value) };
+  localStorage.setItem(LEADERS_KEY, JSON.stringify(data));
+  const ok = await _saveJsonToCloud(LEADERS_FILE, data);
+  showToast(ok ? '保存しました（全端末に反映されます）' : 'クラウドに保存できませんでした。もう一度お試しください', ok ? 'success' : 'error');
+}
+
 function closeAiSummaryModal() {
   document.getElementById('ai-summary-modal').style.display = 'none';
   document.body.style.overflow = '';
@@ -9501,7 +9547,7 @@ async function _fetchLwMessages(home, fromIso, toIso) {
     const homeNames = [home, ...getSettings().homes.map(h => h.name)];
     const items = all
       .filter(f => target && _lwMatchHome(f.HouseName, homeNames) === target)
-      .filter(f => !String(f.MessageText || '').startsWith('【')) // Botが送った要約は除く
+      .filter(f => !String(f.MessageText || '').trim().startsWith('【1週間のまとめ】')) // 貼り付けられた要約は除く。「【依頼】」等の指示は残す
       .sort((a, b) => String(a.PostedAt).localeCompare(String(b.PostedAt)));
     return { items, error: '' };
   } catch (e) {
@@ -9512,17 +9558,32 @@ async function _fetchLwMessages(home, fromIso, toIso) {
 function _formatLwForAi(items, maxChars = 30000) {
   const lines = [];
   let total = 0;
-  for (const f of items) {
+  // 長すぎるときは古い投稿から省く（指示への返答・完了報告は新しい側にあるため）
+  for (let i = items.length - 1; i >= 0; i--) {
+    const f = items[i];
     const d = new Date(f.PostedAt);
     const t = `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
-    const msg = String(f.MessageText || '').replace(/\s+/g, ' ').slice(0, 500);
-    const line = `[${t} ${f.SenderName || '不明'}] ${msg}`;
+    const msg = String(f.MessageText || '').replace(/\s+/g, ' ').slice(0, 1000);
+    const role = _leaderRole(f.SenderName);
+    const line = `[${t} ${f.SenderName || '不明'}${role ? `（${role}）` : ''}] ${msg}`;
     total += line.length;
-    if (total > maxChars) { lines.push('（以降は長いため省略）'); break; }
-    lines.push(line);
+    if (total > maxChars) { lines.unshift('（これより前は長いため省略）'); break; }
+    lines.unshift(line);
   }
   return lines.join('\n');
 }
+
+// 管理者からの指示・設備などの連絡を要約に載せるときの共通ルール
+const LW_TASK_RULES = `- 利用者のことだけでなく、建物・設備・備品の故障や修理の進み具合、業者の予定、管理者からの依頼・指示・お知らせも、省かずに載せる
+- 「管理者からの指示・依頼」には、送信者名の後ろに（管理者）（代表）などの役職が付いた人から職員への依頼・指示を、1件ずつ書く。役職が付いた送信者が1人もいなければ、内容から指示と分かるものを書く。役職を推測で付けない
+- 指示の内容は、何を・いつまでに・誰がするのかが分かるように書く。期限や担当が書かれていなければ補わない
+- 指示ごとに、その後の投稿と日報を確認し、次のどれか1つを先頭に付ける
+  ［対応済み］：実施した・終わったという報告がある
+  ［対応中］：始めた、手配した、一部だけ終わったという報告がある
+  ［返答あり・実施未確認］：「了解しました」「承知しました」などの返答だけで、実施の報告がない
+  ［返答未確認］：返答も実施の報告も、記録に見当たらない
+- 返答や報告があれば、その日付と名前を添える。「了解」だけで［対応済み］にしない。どの指示への返答か分からないものは、対応済みの根拠にしない
+- 返答や実施の報告がいらないお知らせは、指示に入れず「設備・業務連絡」に書く`;
 
 // 日付文字列（YYYY-MM-DD）の範囲を、日本時間の0:00〜23:59のISO文字列にする
 function _lwRangeIso(fromDate, toDate) {
@@ -9711,7 +9772,7 @@ ${rows.length ? _formatRowsForAi(rows) : '（この期間の日報はありま�
 ＜LINE WORKS（職員間の申し送り・連絡）＞
 ${lw.items.length ? _formatLwForAi(lw.items) : '（この期間のLINE WORKSの記録はありません）'}
 
-日報とLINE WORKSの両方を踏まえて、管理者が把握すべき要点をまとめてください。
+日報とLINE WORKSの両方を踏まえて、出勤した職員と管理者が把握すべき要点をまとめてください。
 
 条件:
 - 画面のテキスト欄に表示するため、#、**、表、コードブロックは使わない。見出しは【】、箇条書きは「・」
@@ -9726,9 +9787,18 @@ ${lw.items.length ? _formatLwForAi(lw.items) : '（この期間のLINE WORKSの�
 ■異常報告・特記事項
 ・（日付）項目：内容
 
+■管理者からの指示・依頼
+・［対応状況］（日付・指示した人）指示の内容 → 返答・対応の内容（日付・名前）
+（まだ終わっていないものを先に書く。なければ「特になし」）
+
+■設備・業務連絡
+・（日付）内容：今の状況（例：故障、業者に連絡済み、修理日）
+（なければ「特になし」）
+
 ■今後の対応・要観察
 ・継続して見るべきこと。特になければ「特になし」
 
+${LW_TASK_RULES}
 - LINE WORKSにしか書かれていない重要な出来事（受診・服薬変更・トラブル・家族連絡など）には「（LINE WORKS）」と添える
 - 日報とLINE WORKSで内容が食い違う場合は、両方を併記する
 - 書かれていないことは推測で補わない
@@ -9744,7 +9814,7 @@ ${lw.items.length ? _formatLwForAi(lw.items) : '（この期間のLINE WORKSの�
       },
       body: JSON.stringify({
         model: 'claude-haiku-4-5',
-        max_tokens: 2500,
+        max_tokens: 4000,
         stream: true,
         messages: [{ role: 'user', content: prompt }],
       }),
@@ -9912,6 +9982,8 @@ async function runNightSummary() {
       statusEl.textContent = `${label}（${_nsHome}）の日報・LINE WORKSの記録が見つかりません。名前・勤務・日付を確認してください。`;
       return;
     }
+    // 他の人の投稿は、指示・設備の連絡と、その対応状況を拾うためだけに使う
+    const lwOthers = lw.items.filter(f => !lwItems.includes(f));
     const residents = [...new Set(rows.map(r => r.values[VH['利用者名']]).filter(Boolean))];
     const lwInfo = lw.error ? '（LINE WORKSは取り込めませんでした：' + lw.error + '）' : `・LINE WORKS ${lwItems.length}件`;
     statusEl.textContent = `日報${rows.length}件${lwInfo}を要約中...`;
@@ -9926,12 +9998,15 @@ ${rows.length ? _formatRowsForAi(rows) : '（この勤務の日報はありま�
 ＜LINE WORKS（この勤務中の投稿）＞
 ${lwItems.length ? _formatLwForAi(lwItems, 12000) : '（この勤務中のLINE WORKSの投稿はありません）'}
 
+＜参考：同じ時間帯の、ほかの人のLINE WORKSの投稿＞
+${lwOthers.length ? _formatLwForAi(lwOthers, 12000) : '（ありません）'}
+
 この記録をもとに、${staffName} さんが次の勤務者へLINE WORKSで送る申し送り文を作ってください。
 
 条件:
 - LINE WORKSはMarkdownを表示できないため、#、**、表、コードブロックは使わない
 - 見出しは【】、箇条書きは「・」を使う
-- 次の形で、全体で400字程度におさめる
+- 次の形で、全体で600字程度におさめる
 
 【申し送り】${_nsHome} ${label}
 担当：${staffName}
@@ -9943,10 +10018,21 @@ ${lwItems.length ? _formatLwForAi(lwItems, 12000) : '（この勤務中のLINE W
 ・（利用者名）：体調・様子・対応したことを1〜2行
 （記録にある利用者を全員）
 
+■管理者からの指示・依頼
+・［対応状況］（指示した人）指示の内容 → 返答・対応の内容
+（なければこの見出しごと省く）
+
+■設備・業務連絡
+・内容と今の状況
+（なければこの見出しごと省く）
+
 ■次の勤務者へ（要対応・要観察）
 ・服薬・受診・体調の変化・連絡事項など、引き継ぐべきこと
 ・特になければ「特になし」
 
+${LW_TASK_RULES}
+- ［対応済み］以外の指示は「次の勤務者へ」にも短く書く
+- ＜参考＞の投稿は「管理者からの指示・依頼」「設備・業務連絡」とその引き継ぎだけに使い、${staffName} さんがしたことのように書かない
 - 日報とLINE WORKSで同じ出来事が重なる場合は、1つにまとめる
 - 記録に書かれていないことは推測で足さない
 - 「〜でした」「〜をお願いします」の簡潔な丁寧語で`;
@@ -9961,7 +10047,7 @@ ${lwItems.length ? _formatLwForAi(lwItems, 12000) : '（この勤務中のLINE W
       },
       body: JSON.stringify({
         model: 'claude-haiku-4-5',
-        max_tokens: 1500,
+        max_tokens: 2500,
         stream: true,
         messages: [{ role: 'user', content: prompt }],
       }),

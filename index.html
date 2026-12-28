@@ -1366,7 +1366,8 @@
         <label><input type="checkbox" id="plan-col-final" checked onchange="renderPlanPeriod()"> 本案</label>
       </div>
       <div id="plan-period"></div>
-      <button class="btn btn-secondary" style="margin-top:8px" onclick="copyPlanPeriod()">一覧をコピー（Excelに貼り付け用）</button>
+      <button class="btn btn-secondary" style="margin-top:8px" onclick="printPlanPeriod()">一覧をPDFにする</button>
+      <div style="font-size:11px;color:var(--text-muted);margin-top:6px">印刷画面が開きます。送信先（プリンター）で「PDFに保存」を選んでください。紙への印刷もできます。</div>
     </div>
     <div class="card">
       <div class="card-title">過去のデータ</div>
@@ -1645,7 +1646,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-9';
+const APP_VERSION = 'v2026.12.28-10';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -10409,14 +10410,41 @@ function renderPlanPeriod() {
     : '<div style="font-size:13px;color:var(--text-muted)">この期間の記録はありません</div>';
 }
 
-async function copyPlanPeriod() {
+// 印刷用の表を別タブに開く。印刷画面で「PDFに保存」を選ぶとPDFになる（題名がファイル名の初めの値になる）
+function printPlanPeriod() {
   if (!_planData) return;
-  const { rows, steps, hit, error } = _planPeriodRows();
+  const { rows, error } = _planPeriodRows();
   if (error || !rows.length) { showToast(error || 'この期間の記録はありません', 'error'); return; }
-  const tsv = [['住居', '氏名', '種別', ...steps.map(x => x[1])], ...rows.map(({ p, r }) => [p.home, p.name + (p.left ? '（退去）' : ''), _planTrial(r) ? '体験利用' : '本利用',
-    ...steps.map(([k]) => r[k] && !hit(r[k]) ? `（${_planJp(r[k])}）` : _planJp(r[k]))])].map(a => a.map(v => String(v || '').replace(/[\t\r\n]/g, ' ')).join('\t')).join('\n');
-  try { await navigator.clipboard.writeText(tsv); showToast(`${rows.length}件をコピーしました`, 'success'); }
-  catch (e) { showToast('コピーできませんでした', 'error'); }
+  const win = window.open('', '_blank');
+  if (!win) { showToast('ポップアップがブロックされました。許可してください', 'error'); return; }
+  win.document.write(_planPrintHtml(_nsFmt(new Date())));
+  win.document.close();
+  setTimeout(() => { win.focus(); win.print(); }, 500);
+}
+
+function _planPrintHtml(today) {
+  const { rows, steps, hit } = _planPeriodRows();
+  const from = document.getElementById('plan-from').value, to = document.getElementById('plan-to').value;
+  const lines = rows.map(({ p, r }) => `<tr><td>${escHtml(p.home)}</td><td>${escHtml(p.name)}${p.left ? '（退去）' : ''}</td><td class="c">${_planTrial(r) ? '体験利用' : '本利用'}</td>` +
+    steps.map(([k]) => `<td class="c">${!r[k] ? '－' : hit(r[k]) ? escHtml(_planJp(r[k])) + (r[k] > today ? '（予定）' : '') : `（${escHtml(_planJp(r[k]))}）`}</td>`).join('') + '</tr>').join('');
+  return `<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8"><title>個別支援計画書_一覧_${from}_${to}</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{font-family:'Yu Gothic','Meiryo','Hiragino Kaku Gothic ProN',sans-serif;font-size:9pt;color:#111;padding:8px}
+  h1{font-size:13pt;color:#1a3a5c}
+  p{font-size:8.5pt;margin:3px 0 8px}
+  table{width:100%;border-collapse:collapse}
+  th{background:#1a3a5c;color:#fff;padding:5px 4px;border:1px solid #0d2240;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  td{padding:4px 5px;border:1px solid #999}
+  .c{text-align:center;white-space:nowrap}
+  tr{page-break-inside:avoid}
+  @page{size:A4 portrait;margin:12mm 10mm}
+</style></head><body>
+<h1>個別支援計画書　実施日の一覧</h1>
+<p>期間：${_planJp(from)}〜${_planJp(to)}　／　${rows.length}件　／　作成日：${_planJp(today)}<br>かっこ内の日付は期間外、「－」は未入力です。</p>
+<table><thead><tr>${['住居', '氏名', '種別', ...steps.map(x => x[1])].map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${lines}</tbody></table>
+</body></html>`;
 }
 
 function openPlanPerson(id) {

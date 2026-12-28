@@ -1353,8 +1353,28 @@
       <div style="font-size:11px;color:var(--text-muted);margin-top:8px">次回更新＝済んだ本案の日の5か月後。先の日付の本案は「予定」として扱い、その日が来るまで更新対象に残ります。体験利用は対象外です。</div>
     </div>
     <div id="plan-due"></div>
-    <label style="display:block;font-size:13px;margin:8px 4px"><input type="checkbox" id="plan-show-left" onchange="renderPlan()"> 退去した人も一覧に表示する</label>
-    <div id="plan-list"></div>
+    <div class="card">
+      <div class="card-title">期間を指定した一覧</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label style="font-size:12px">開始日<input type="date" id="plan-from" class="form-input" style="margin:0" onchange="renderPlanPeriod()"></label>
+        <label style="font-size:12px">終了日<input type="date" id="plan-to" class="form-input" style="margin:0" onchange="renderPlanPeriod()"></label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;margin:10px 0">
+        <label><input type="checkbox" id="plan-col-mon" checked onchange="renderPlanPeriod()"> モニタリング</label>
+        <label><input type="checkbox" id="plan-col-draft" onchange="renderPlanPeriod()"> 原案</label>
+        <label><input type="checkbox" id="plan-col-meet" checked onchange="renderPlanPeriod()"> 支援者会議</label>
+        <label><input type="checkbox" id="plan-col-final" checked onchange="renderPlanPeriod()"> 本案</label>
+      </div>
+      <div id="plan-period"></div>
+      <button class="btn btn-secondary" style="margin-top:8px" onclick="copyPlanPeriod()">一覧をコピー（Excelに貼り付け用）</button>
+    </div>
+    <div class="card">
+      <div class="card-title">過去のデータ</div>
+      <div style="font-size:12px;color:var(--text-muted)">名前を押すと、これまでの記録が開きます。</div>
+      <label style="display:block;font-size:13px;margin:8px 0"><input type="checkbox" id="plan-show-left" onchange="renderPlan()"> 退去した人も表示する</label>
+      <div id="plan-list"></div>
+      <button class="btn btn-secondary" style="margin-top:12px" onclick="openPlanPerson('new')">＋ 利用者を追加</button>
+    </div>
     <div class="card">
       <details>
         <summary style="cursor:pointer;font-weight:700;color:var(--primary)">Excelから取り込む（最初の1回用）</summary>
@@ -1369,6 +1389,11 @@
 <div id="plan-edit-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9000;overflow-y:auto">
   <div style="background:#fff;border-radius:16px;padding:16px;width:min(480px,94vw);margin:24px auto">
     <div id="plan-edit-title" style="font-size:16px;font-weight:700;margin-bottom:10px"></div>
+    <div id="plan-edit-new" style="display:none;margin-bottom:10px">
+      <label style="font-size:12px;display:block">住居<input type="text" id="plan-new-home" class="form-input" list="plan-home-options" style="margin:0 0 6px"></label>
+      <datalist id="plan-home-options"></datalist>
+      <label style="font-size:12px;display:block">氏名<input type="text" id="plan-new-name" class="form-input" style="margin:0"></label>
+    </div>
     <button type="button" class="btn btn-secondary" style="margin-bottom:10px" onclick="addPlanRow()">＋ 新しい回を追加</button>
     <div id="plan-edit-rows"></div>
     <label style="display:block;font-size:13px;margin:8px 0"><input type="checkbox" id="plan-edit-left"> 退去済み（更新対象から外す）</label>
@@ -1620,7 +1645,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-7';
+const APP_VERSION = 'v2026.12.28-9';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -1871,14 +1896,8 @@ async function afterLogin() {
     const jumped = await _handleJumpParams();
     // 再読み込み前に開いていた画面へ復元（ジャンプ時はそちらを優先）
     if (!jumped) _restoreLastScreen(lastScreen);
-    // 交通費設定もバックグラウンドで同期
-    loadCommuteFromCloud().catch(() => {});
-    // 食材費配分設定・社労士スタッフ順序・請求書マスタも端末間で共有（バックグラウンド同期）
-    _loadJsonToLocalStorage('配分設定.json', 'nippou_budget_settings').catch(() => {});
-    _loadJsonToLocalStorage('スタッフ順序.json', INV_SR_KEY).catch(() => {});
-    _loadJsonToLocalStorage('請求書入居者.json', INV_RES_KEY).catch(() => {});
-    _loadJsonToLocalStorage('請求書設定.json', INV_SET_KEY).catch(() => {});
-    _loadJsonToLocalStorage('光熱費.json', UTIL_KEY).catch(() => {});
+    // 管理用データは起動時に読み込まない（管理画面を開いたときだけ）。権限のない端末に残っている控えは消す
+    _cleanAdminCache();
     _loadJsonToLocalStorage(LEADERS_FILE, LEADERS_KEY).catch(() => {});
     // 設定のクラウド同期はバックグラウンドで実行（タイムアウトしてもUI表示を妨げない）
     loadSettingsFromCloud().then(() => {
@@ -2072,24 +2091,21 @@ async function createExcelDatabase() {
 
 // 管理者PINの照合
 // このコードは誰でも閲覧できるため、PINも照合用の値もここには書かない。
-// 照合用の値（PINに戻せない形）は、SharePointの「管理者PIN.json」に置く。作成・変更は社内の「管理者PIN設定」ツールで行う
+// 照合用の値（PINに戻せない形）は、SharePointの「管理者専用データ」の「管理者PIN.json」に置く。作成・変更は社内の「管理者PIN設定」ツールで行う
 const PIN_FILE = '管理者PIN.json';
 const PIN_CACHE_KEY = 'nippou_pin_verifier'; // 通信できないときの控え
 
 async function _loadPinVerifier() {
   const valid = v => v && v.salt && v.hash && v.iterations >= 100000;
   let info;
-  try {
-    await initSharepointDrive();
-    const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PIN_FILE}`);
-    const meta = await _planFetch('PINの確認', url, { headers: { Authorization: `Bearer ${await getToken()}` }, cache: 'no-store' });
-    if (meta.status === 404) { localStorage.removeItem(PIN_CACHE_KEY); info = 'none'; }
-    else if (meta.ok) {
-      const res = await _planFetch('PINの確認', (await meta.json())['@microsoft.graph.downloadUrl']);
-      if (res.ok) info = await res.json();
+  try { info = (await _adminLoad(PIN_FILE)).data; }
+  catch (e) {
+    if (e.noAccess || e.missing) {
+      localStorage.removeItem(PIN_CACHE_KEY);
+      throw e.missing ? new Error('管理者PINが設定されていません。管理者へ連絡してください') : e;
     }
-  } catch (e) { console.warn('PINの照合用データを読み込めません:', e.message); }
-  if (info === 'none') throw new Error('管理者PINが設定されていません。管理者へ連絡してください');
+    console.warn('PINの照合用データを読み込めません:', e.message);
+  }
   if (valid(info)) { localStorage.setItem(PIN_CACHE_KEY, JSON.stringify(info)); return info; }
   try { info = JSON.parse(localStorage.getItem(PIN_CACHE_KEY)); } catch { info = null; }
   if (valid(info)) return info;
@@ -2263,6 +2279,98 @@ async function saveSettingsToCloud(settings) {
     showToast('クラウドへの設定保存に失敗しました。ローカルには保存されています。', 'error');
     console.error('saveSettingsToCloud error:', e);
     return false;
+  }
+}
+
+// ---------- 管理者専用データ ----------
+// 請求書・個別支援計画などは、管理者だけが開けるSharePointのライブラリに置く（守っているのはSharePointの権限）
+const ADMIN_LIBRARY = '管理者専用データ';
+let _adminDriveId = '';
+let _adminSync = null;
+
+const _adminFiles = () => [
+  ['配分設定.json', 'nippou_budget_settings'], ['スタッフ順序.json', INV_SR_KEY], ['請求書入居者.json', INV_RES_KEY],
+  ['請求書設定.json', INV_SET_KEY], ['光熱費.json', UTIL_KEY], [COMMUTE_FILE, COMMUTE_KEY],
+];
+
+function _noAdminAccess() {
+  const e = new Error(`このアカウントでは開けません（SharePointの「${ADMIN_LIBRARY}」を開く権限が必要です）`);
+  e.noAccess = true;
+  return e;
+}
+
+async function _initAdminDrive() {
+  if (_adminDriveId) return _adminDriveId;
+  const g = async (step, path) => _planFetch(step, 'https://graph.microsoft.com/v1.0' + path, { headers: { Authorization: `Bearer ${await getToken()}` }, cache: 'no-store' });
+  const site = await g('管理者専用データの確認', `/sites/${new URL(CONFIG.sharepointSiteUrl).hostname}`);
+  if (!site.ok) throw new Error(`管理者専用データの確認エラー（${site.status}）`);
+  const res = await g('管理者専用データの確認', `/sites/${(await site.json()).id}/drives?$select=id,name`);
+  if (!res.ok) throw new Error(`管理者専用データの確認エラー（${res.status}）`);
+  const drive = (await res.json()).value.find(d => d.name === ADMIN_LIBRARY);
+  if (!drive) throw _noAdminAccess();
+  const root = await g('管理者専用データの確認', `/drives/${drive.id}/root?$select=id`);
+  if (root.status === 403 || root.status === 404) throw _noAdminAccess();
+  if (!root.ok) throw new Error(`管理者専用データの確認エラー（${root.status}）`);
+  return (_adminDriveId = drive.id);
+}
+
+const _adminUrl = async fileName => `https://graph.microsoft.com/v1.0/drives/${await _initAdminDrive()}/root:/${encodeURIComponent(fileName)}`;
+
+async function _adminLoad(fileName) {
+  const meta = await _planFetch('最新データの確認', await _adminUrl(fileName), { headers: { Authorization: `Bearer ${await getToken()}` }, cache: 'no-store' });
+  if (meta.status === 403) throw _noAdminAccess();
+  // 無いまま続けると、空のデータで上書きしてしまうため止める
+  if (meta.status === 404) { const e = new Error(`「${ADMIN_LIBRARY}」に ${fileName} がありません`); e.missing = true; throw e; }
+  if (!meta.ok) throw new Error(`読み込みエラー（${meta.status}）`);
+  const info = await meta.json();
+  // 「:/content」は別サイトへ転送され、認証ヘッダー付きだとブラウザに止められることがある。
+  // そのため、転送先（有効時間の短いダウンロード用URL）を、ヘッダーを付けずに直接読む
+  const dl = info['@microsoft.graph.downloadUrl'];
+  if (!dl) throw new Error('読み込みエラー（ダウンロード先を取得できません）');
+  const res = await _planFetch('最新データの読み込み', dl);
+  if (!res.ok) throw new Error(`読み込みエラー（${res.status}）`);
+  return { data: await res.json(), etag: info.eTag };
+}
+
+async function _adminPut(fileName, obj, etag) {
+  return _planFetch('保存', (await _adminUrl(fileName)) + ':/content', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${await getToken()}`, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) },
+    body: new TextEncoder().encode(JSON.stringify(obj, null, 2)),
+  });
+}
+
+async function _adminSave(fileName, obj) {
+  try {
+    const res = await _adminPut(fileName, obj);
+    if (!res.ok) throw new Error(`保存エラー（${res.status}）`);
+    return true;
+  } catch (e) {
+    console.warn(`${fileName} の保存に失敗:`, e.message);
+    showToast(`${fileName.replace('.json', '')}をSharePointに保存できませんでした。もう一度保存してください`, 'error');
+    return false;
+  }
+}
+
+// 請求書・食材費の画面を開く前に、最新の管理用データを読み込む（1回の起動につき1度）
+async function _openAdminData() {
+  if (sessionStorage.getItem('admin_unlocked') !== '1') { showToast('管理者PINの入力が必要です', 'error'); return false; }
+  if (!_adminSync) {
+    showToast('管理用データを読み込み中...', 'success');
+    _adminSync = Promise.all(_adminFiles().map(async ([file, key]) => [key, (await _adminLoad(file)).data]))
+      .then(list => list.forEach(([key, data]) => localStorage.setItem(key, JSON.stringify(data))));
+  }
+  try { await _adminSync; return true; }
+  catch (e) { _adminSync = null; showToast(e.message, 'error'); return false; }
+}
+
+// 管理者専用データを開けないアカウントなら、以前の版がこの端末に残した控えを消す
+async function _cleanAdminCache() {
+  try { await _initAdminDrive(); }
+  catch (e) {
+    if (!e.noAccess) return; // 通信エラーのときは消さない
+    for (const [, key] of _adminFiles()) localStorage.removeItem(key);
+    localStorage.removeItem(PIN_CACHE_KEY);
   }
 }
 
@@ -5478,10 +5586,11 @@ function saveBudgetSettings() {
   localStorage.setItem('nippou_budget_settings', JSON.stringify(store));
   showToast(`${homeName}の配分設定を保存しました`, 'success');
   // 端末間で共有するためクラウドにも保存（失敗してもローカルには保存済み）
-  _saveJsonToCloud('配分設定.json', store);
+  _adminSave('配分設定.json', store);
 }
 
-function showBudgetScreen() {
+async function showBudgetScreen() {
+  if (!(await _openAdminData())) return;
   const { homes } = getSettings();
   const sel = document.getElementById('budget-home');
   sel.innerHTML = '<option value="">住居を選択</option>';
@@ -6389,7 +6498,7 @@ const INV_SR_KEY  = 'nippou_sr_staff_order';
 function _getInvRes() { return JSON.parse(localStorage.getItem(INV_RES_KEY) || '[]'); }
 function _setInvRes(d) {
   localStorage.setItem(INV_RES_KEY, JSON.stringify(d));
-  _saveJsonToCloud('請求書入居者.json', d);   // 端末間で共有
+  _adminSave('請求書入居者.json', d);   // 端末間で共有
 }
 function _getInvSet() {
   const def = {
@@ -6408,7 +6517,7 @@ function _getInvSet() {
 }
 function _setInvSet(d) {
   localStorage.setItem(INV_SET_KEY, JSON.stringify(d));
-  _saveJsonToCloud('請求書設定.json', d);   // 端末間で共有
+  _adminSave('請求書設定.json', d);   // 端末間で共有
 }
 function _getFormsData() {
   return JSON.parse(localStorage.getItem(INV_FRM_KEY) ||
@@ -6429,7 +6538,7 @@ function _getUtil() {
 }
 function _setUtil(d, { toCloud = true } = {}) {
   localStorage.setItem(UTIL_KEY, JSON.stringify(d));
-  if (toCloud) _saveJsonToCloud('光熱費.json', d); // 端末間で共有（非公開SharePoint）
+  if (toCloud) _adminSave('光熱費.json', d); // 端末間で共有（非公開SharePoint）
 }
 
 // 問い合わせ方法メモは全て利用者がアプリで入力し、非公開SharePoint（光熱費.json）に保存する。
@@ -6606,7 +6715,8 @@ function _syncInvDataMonth() {
   if (csvEl?.value && dataEl) dataEl.value = _prevMonthOf(csvEl.value);
 }
 
-function showInvoiceScreen() {
+async function showInvoiceScreen() {
+  if (!(await _openAdminData())) return;
   const now = new Date();
   const ym = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
   const csvEl = document.getElementById('inv-csv-month');
@@ -7506,41 +7616,7 @@ function _getCommute() {
 
 function _setCommute(d) {
   localStorage.setItem(COMMUTE_KEY, JSON.stringify(d));
-  _saveCommuteToCloud(d); // バックグラウンドで実行（失敗してもローカルには保存済み）
-}
-
-async function _saveCommuteToCloud(d) {
-  try {
-    await initSharepointDrive();
-    const token = await getToken();
-    const bytes = new TextEncoder().encode(JSON.stringify(d, null, 2));
-    const url = `https://graph.microsoft.com/v1.0` +
-      driveApi(`/root:/${CONFIG.excelFolderName}/${COMMUTE_FILE}:/content`);
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: bytes,
-    });
-    if (!res.ok) throw new Error(`保存エラー: ${res.status}`);
-  } catch (e) {
-    console.warn('交通費設定のクラウド保存に失敗（ローカルには保存済み）:', e.message);
-  }
-}
-
-async function loadCommuteFromCloud() {
-  try {
-    await initSharepointDrive();
-    const token = await getToken();
-    const url = `https://graph.microsoft.com/v1.0` +
-      driveApi(`/root:/${CONFIG.excelFolderName}/${COMMUTE_FILE}:/content`);
-    const res = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });
-    if (res.ok) {
-      const data = await res.json();
-      localStorage.setItem(COMMUTE_KEY, JSON.stringify(data));
-    }
-  } catch (e) {
-    console.warn('交通費設定のクラウド読み込みをスキップ:', e.message);
-  }
+  _adminSave(COMMUTE_FILE, d);
 }
 
 // --- マスタ取込（addresses.xlsx / 距離マスタ.xlsx）---
@@ -8745,7 +8821,7 @@ function saveSrStaff() {
   _setSrStaff(staff);
   showToast('スタッフ順序を保存しました', 'success');
   // 端末間で共有するためクラウドにも保存（失敗してもローカルには保存済み）
-  _saveJsonToCloud('スタッフ順序.json', staff);
+  _adminSave('スタッフ順序.json', staff);
 }
 
 async function handleSrStaffCsvUpload(input) {
@@ -8791,7 +8867,7 @@ async function handleSrStaffCsvUpload(input) {
     _renderSrStaff();
     showToast(`スタッフ順序を登録しました（${staff.length}名）`, 'success');
     // 端末間で共有するためクラウドにも保存
-    _saveJsonToCloud('スタッフ順序.json', staff);
+    _adminSave('スタッフ順序.json', staff);
   } catch (e) {
     showToast(`CSV読み込みエラー: ${e.message}`, 'error');
     console.error(e);
@@ -10224,23 +10300,9 @@ async function _planFetch(step, url, opts) {
 }
 
 async function _planLoad() {
-  await initSharepointDrive();
-  const headers = { Authorization: `Bearer ${await getToken()}` };
-  const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}`);
-  const meta = await _planFetch('最新データの確認', url, { headers, cache: 'no-store' });
-  if (meta.status === 404) return { data: { people: [] }, etag: '' };
-  if (!meta.ok) throw new Error(`読み込みエラー（${meta.status}）`);
-  const info = await meta.json();
-  const etag = info.eTag;
-  // 「:/content」は別サイトへ転送され、認証ヘッダー付きだとブラウザに止められることがある。
-  // そのため、転送先（有効時間の短いダウンロード用URL）を、ヘッダーを付けずに直接読む
-  const dl = info['@microsoft.graph.downloadUrl'];
-  if (!dl) throw new Error('読み込みエラー（ダウンロード先を取得できません）');
-  const res = await _planFetch('最新データの読み込み', dl);
-  if (!res.ok) throw new Error(`読み込みエラー（${res.status}）`);
-  const data = await res.json();
-  if (!Array.isArray(data.people)) throw new Error('保存データの形式が正しくありません');
-  return { data, etag };
+  const r = await _adminLoad(PLAN_FILE);
+  if (!Array.isArray(r.data.people)) throw new Error('保存データの形式が正しくありません');
+  return r;
 }
 
 // 最新のデータを読み直してから変更を当てて保存する（管理者が同時に使っても、相手の入力を消さない）
@@ -10248,30 +10310,11 @@ async function _planUpdate(change) {
   for (let i = 0; i < 3; i++) {
     const { data, etag } = await _planLoad();
     change(data);
-    const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}:/content`) +
-      (etag ? '' : '?@microsoft.graph.conflictBehavior=fail');
-    const res = await _planFetch('保存', url, {
-      method: 'PUT',
-      headers: { Authorization: `Bearer ${await getToken()}`, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) },
-      body: new TextEncoder().encode(JSON.stringify(data, null, 2)),
-    });
+    const res = await _adminPut(PLAN_FILE, data, etag);
     if (res.ok) { _planData = data; return; }
     if (res.status !== 412 && res.status !== 409) throw new Error(`保存エラー（${res.status}）`);
   }
   throw new Error('ほかの人の保存と重なりました。もう一度お試しください');
-}
-
-// 設定画面の利用者のうち、まだ記録がない人も一覧に出す（登録漏れに気づけるように）
-function _planPeople() {
-  const known = new Set(_planData.people.map(p => _planNorm(p.name)));
-  const extra = [];
-  for (const h of getSettings().homes) for (const r of h.residents) {
-    const n = _planNorm(r.name);
-    if (!n || known.has(n)) continue;
-    known.add(n);
-    extra.push({ id: 'new:' + n, home: h.name, name: r.name, left: false, records: [] });
-  }
-  return [..._planData.people, ...extra];
 }
 
 async function showPlanScreen() {
@@ -10279,6 +10322,11 @@ async function showPlanScreen() {
   showScreen('plan');
   _planOpenId = '';
   document.getElementById('plan-month').value = _nsFmt(new Date()).slice(0, 7);
+  // 期間の初めの値は今年度（4月〜翌年3月）
+  const now = new Date(), fy = now.getFullYear() - (now.getMonth() < 3 ? 1 : 0);
+  document.getElementById('plan-from').value = `${fy}-04-01`;
+  document.getElementById('plan-to').value = `${fy + 1}-03-31`;
+  document.getElementById('plan-period').innerHTML = '';
   document.getElementById('plan-due').innerHTML = '<div class="card">読み込み中...</div>';
   document.getElementById('plan-list').innerHTML = '';
   try {
@@ -10295,7 +10343,7 @@ function renderPlan() {
   const today = _nsFmt(new Date());
   const month = document.getElementById('plan-month').value;
   const showLeft = document.getElementById('plan-show-left').checked;
-  const all = _planPeople();
+  const all = _planData.people;
   const rows = all.filter(p => !p.left).map(p => ({ p, s: _planStatus(p, today) }));
   const tag = {
     over: ['6か月超過', '#c62828', '#fdecea'], due: ['更新対象', '#b26a00', '#fff4e0'],
@@ -10312,26 +10360,75 @@ function renderPlan() {
   const byDate = (a, b) => (a.s.next || '').localeCompare(b.s.next || '');
   const due = rows.filter(r => r.s.level === 'over' || r.s.level === 'due').sort(byDate);
   const picked = rows.filter(r => month && r.s.next.slice(0, 7) === month).sort(byDate);
-  const none = rows.filter(r => r.s.level === 'none');
   const sec = (title, list, empty) => `<div class="card"><div class="card-title">${title}（${list.length}名）</div>${list.map(item).join('') || `<div style="font-size:13px;color:var(--text-muted)">${empty}</div>`}</div>`;
   document.getElementById('plan-due').innerHTML =
     sec('今、更新が必要な人', due, '該当者はいません') +
-    sec(`${month ? _planJp(month) : '選んだ月'} に更新時期が来る人`, picked, '該当者はいません') +
-    (none.length ? sec('本案の記録がない人', none, '') : '');
+    sec(`${month ? _planJp(month) : '選んだ月'} に更新時期が来る人`, picked, '該当者はいません');
 
-  const homes = [...new Set(all.map(p => p.home))];
-  document.getElementById('plan-list').innerHTML = '<div class="card"><div class="card-title">全員の一覧</div>' + homes.map(h => {
-    const list = rows.filter(r => r.p.home === h);
-    const left = showLeft ? all.filter(p => p.left && p.home === h).map(p => ({ p, s: { ..._planStatus(p, today), level: 'ok', cur: null } })) : [];
-    return list.length + left.length ? `<div style="font-weight:700;margin-top:12px">${escHtml(h)}</div>` + list.map(item).join('') + left.map(item).join('') : '';
-  }).join('') + '</div>';
+  // 過去のデータ：住居ごとに名前を並べ、押すとその人の記録（新しい順）を開く
+  const history = p => {
+    const s = _planStatus(p, today);
+    const mark = p.left ? '<span style="font-size:11px;color:#555;background:#eee;padding:2px 8px;border-radius:10px">退去</span>' : badge(s.level);
+    const lines = [...p.records].reverse().map(r => `<tr><td>${_planTrial(r) ? '体験' : '本利用'}</td>` + PLAN_STEPS.map(([k]) => `<td>${_planCell(r[k], today)}</td>`).join('') + '</tr>').join('');
+    return `<details${p.id === _planOpenId ? ' open' : ''} style="border:1px solid var(--border);border-radius:8px;padding:10px;margin-top:6px">
+      <summary style="cursor:pointer"><b>${escHtml(p.name)}</b> ${mark}</summary>
+      ${lines ? _planTable(['種別', ...PLAN_STEPS.map(x => x[1])], lines) : '<div style="font-size:13px;margin-top:6px">記録はありません</div>'}
+      <button type="button" class="btn btn-secondary" style="margin-top:8px" data-plan-id="${escHtml(p.id)}" onclick="openPlanPerson(this.dataset.planId)">記録を追加・修正する</button>
+    </details>`;
+  };
+  const shown = all.filter(p => showLeft || !p.left);
+  document.getElementById('plan-list').innerHTML = [...new Set(shown.map(p => p.home))].map(h =>
+    `<div style="font-weight:700;margin-top:12px">${escHtml(h)}</div>` + shown.filter(p => p.home === h).map(history).join('')).join('') || '記録はありません';
+  renderPlanPeriod();
+}
+
+const _planCell = (ds, today) => ds ? escHtml(_planJp(ds)) + (ds > today ? '<br><small>予定</small>' : '') : '－';
+const _planTable = (heads, lines) => `<div style="overflow-x:auto;margin-top:8px"><table border="1" cellpadding="6" style="border-collapse:collapse;border-color:var(--border);font-size:12px;white-space:nowrap;width:100%"><thead><tr style="background:#f3f6fa">${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${lines}</tbody></table></div>`;
+
+// 選んだ項目の日付が1つでも期間に入る回を集める。期間外の日付は、記録漏れと見分けられるようにかっこで示す
+function _planPeriodRows() {
+  const from = document.getElementById('plan-from').value, to = document.getElementById('plan-to').value;
+  const steps = PLAN_STEPS.filter(([k]) => document.getElementById('plan-col-' + k).checked);
+  const error = !from || !to ? '開始日と終了日を入れてください' : from > to ? '終了日が開始日より前になっています' : !steps.length ? '表示する項目を選んでください' : '';
+  const hit = d => !!d && d >= from && d <= to;
+  const rows = error ? [] : _planData.people.flatMap(p => p.records.filter(r => steps.some(([k]) => hit(r[k]))).map(r => ({ p, r })));
+  const homes = [...new Set(_planData.people.map(p => p.home))];
+  const first = r => steps.map(([k]) => r[k]).filter(hit).sort()[0];
+  rows.sort((a, b) => homes.indexOf(a.p.home) - homes.indexOf(b.p.home) || _planData.people.indexOf(a.p) - _planData.people.indexOf(b.p) || first(a.r).localeCompare(first(b.r)));
+  return { rows, steps, hit, error };
+}
+
+function renderPlanPeriod() {
+  if (!_planData) return;
+  const today = _nsFmt(new Date());
+  const { rows, steps, hit, error } = _planPeriodRows();
+  const lines = rows.map(({ p, r }) => `<tr><td>${escHtml(p.home)}</td><td>${escHtml(p.name)}${p.left ? '（退去）' : ''}</td><td>${_planTrial(r) ? '体験' : '本利用'}</td>` +
+    steps.map(([k]) => r[k] && !hit(r[k]) ? `<td style="color:#767676">（${escHtml(_planJp(r[k]))}）</td>` : `<td>${_planCell(r[k], today)}</td>`).join('') + '</tr>').join('');
+  document.getElementById('plan-period').innerHTML = error ? `<div style="font-size:13px;color:#c62828">${error}</div>`
+    : rows.length ? `<div style="font-size:12px;color:var(--text-muted)">${rows.length}件（退去した人を含む）。かっこ内は期間外の日付、「－」は未入力です。</div>` + _planTable(['住居', '氏名', '種別', ...steps.map(x => x[1])], lines)
+    : '<div style="font-size:13px;color:var(--text-muted)">この期間の記録はありません</div>';
+}
+
+async function copyPlanPeriod() {
+  if (!_planData) return;
+  const { rows, steps, hit, error } = _planPeriodRows();
+  if (error || !rows.length) { showToast(error || 'この期間の記録はありません', 'error'); return; }
+  const tsv = [['住居', '氏名', '種別', ...steps.map(x => x[1])], ...rows.map(({ p, r }) => [p.home, p.name + (p.left ? '（退去）' : ''), _planTrial(r) ? '体験利用' : '本利用',
+    ...steps.map(([k]) => r[k] && !hit(r[k]) ? `（${_planJp(r[k])}）` : _planJp(r[k]))])].map(a => a.map(v => String(v || '').replace(/[\t\r\n]/g, ' ')).join('\t')).join('\n');
+  try { await navigator.clipboard.writeText(tsv); showToast(`${rows.length}件をコピーしました`, 'success'); }
+  catch (e) { showToast('コピーできませんでした', 'error'); }
 }
 
 function openPlanPerson(id) {
-  const p = _planPeople().find(x => x.id === id);
+  if (!_planData) return;
+  const isNew = id === 'new';
+  const p = isNew ? { left: false, records: [] } : _planData.people.find(x => x.id === id);
   if (!p) return;
   _planOpenId = id;
-  document.getElementById('plan-edit-title').textContent = `${p.home}　${p.name}`;
+  document.getElementById('plan-edit-title').textContent = isNew ? '利用者を追加' : `${p.home}　${p.name}`;
+  document.getElementById('plan-edit-new').style.display = isNew ? 'block' : 'none';
+  document.getElementById('plan-new-home').value = document.getElementById('plan-new-name').value = '';
+  document.getElementById('plan-home-options').innerHTML = [...new Set(_planData.people.filter(x => !x.left).map(x => x.home))].map(h => `<option value="${escHtml(h)}">`).join('');
   document.getElementById('plan-edit-left').checked = !!p.left;
   document.getElementById('plan-edit-rows').innerHTML = '';
   const recs = p.records.length ? p.records : [{}];
@@ -10371,8 +10468,11 @@ function _planWarnings(records) {
 }
 
 async function savePlanPerson() {
-  const p = _planPeople().find(x => x.id === _planOpenId);
+  const isNew = _planOpenId === 'new';
+  const p = isNew ? { id: _planNewId(), home: document.getElementById('plan-new-home').value.trim(), name: document.getElementById('plan-new-name').value.trim() }
+    : _planData.people.find(x => x.id === _planOpenId);
   if (!p) return;
+  if (isNew && (!p.home || !p.name)) { showToast('住居と氏名を入力してください', 'error'); return; }
   const records = _planSort([...document.querySelectorAll('#plan-edit-rows .plan-row')].map(div =>
     Object.fromEntries([...div.querySelectorAll('input, select')].map(i => [i.dataset.k, i.value || '']))));
   const w = _planWarnings(records);
@@ -10383,9 +10483,11 @@ async function savePlanPerson() {
   try {
     await _planUpdate(d => {
       let t = d.people.find(x => x.id === p.id) || d.people.find(x => _planNorm(x.name) === _planNorm(p.name));
-      if (!t) { t = { id: _planNewId(), home: p.home, name: p.name }; d.people.push(t); }
+      if (isNew && t) throw new Error('同じ氏名の人がすでに登録されています。過去のデータから開いてください');
+      if (!t) { t = { id: p.id, home: p.home, name: p.name }; d.people.push(t); }
       t.left = left; t.records = records;
     });
+    _planOpenId = p.id;
     closePlanPerson(); renderPlan();
     showToast('保存しました', 'success');
   } catch (e) { showToast(e.message, 'error'); }

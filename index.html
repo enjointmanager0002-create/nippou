@@ -1620,7 +1620,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-6';
+const APP_VERSION = 'v2026.12.28-7';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -1642,9 +1642,6 @@ const CONFIG = {
   excelFolderName: '電子日報データ',
   excelFileName: '日報記録.xlsx',
   settingsFileName: '日報設定.json',
-
-  // 管理者PINコード（設定画面の接続設定へのアクセスに使用）
-  adminPin: 'uexui82OEKPBVh',
 
   // テーブル名
   tableName: '日報テーブル',
@@ -2073,24 +2070,50 @@ async function createExcelDatabase() {
   }
 }
 
-// 危険な操作の前にセキュリティパスワードを要求する
-// ※このコードは公開GitHub Pagesで誰でも閲覧できるため、PINを平文で持たずSHA-256ハッシュで照合する。
-//   （4桁PINは総当たり可能なので強固な秘密ではなく、あくまで誤操作防止。真の保護はM365ログイン）
-const _SECURITY_PASS_HASH = '4d2b4fd054827a511593a8d98f315c0a530adae8e76e971fb9892f6a3d8ff320';
-async function _sha256Hex(str) {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+// 管理者PINの照合
+// このコードは誰でも閲覧できるため、PINも照合用の値もここには書かない。
+// 照合用の値（PINに戻せない形）は、SharePointの「管理者PIN.json」に置く。作成・変更は社内の「管理者PIN設定」ツールで行う
+const PIN_FILE = '管理者PIN.json';
+const PIN_CACHE_KEY = 'nippou_pin_verifier'; // 通信できないときの控え
+
+async function _loadPinVerifier() {
+  const valid = v => v && v.salt && v.hash && v.iterations >= 100000;
+  let info;
+  try {
+    await initSharepointDrive();
+    const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PIN_FILE}`);
+    const meta = await _planFetch('PINの確認', url, { headers: { Authorization: `Bearer ${await getToken()}` }, cache: 'no-store' });
+    if (meta.status === 404) { localStorage.removeItem(PIN_CACHE_KEY); info = 'none'; }
+    else if (meta.ok) {
+      const res = await _planFetch('PINの確認', (await meta.json())['@microsoft.graph.downloadUrl']);
+      if (res.ok) info = await res.json();
+    }
+  } catch (e) { console.warn('PINの照合用データを読み込めません:', e.message); }
+  if (info === 'none') throw new Error('管理者PINが設定されていません。管理者へ連絡してください');
+  if (valid(info)) { localStorage.setItem(PIN_CACHE_KEY, JSON.stringify(info)); return info; }
+  try { info = JSON.parse(localStorage.getItem(PIN_CACHE_KEY)); } catch { info = null; }
+  if (valid(info)) return info;
+  throw new Error('通信できず、PINを確認できません。もう一度お試しください');
 }
+
+async function _verifyAdminPin(entered) {
+  const v = await _loadPinVerifier();
+  const bin = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(entered).normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: bin(v.salt), iterations: v.iterations }, key, 256));
+  const want = bin(v.hash);
+  return want.length === bits.length && bits.every((b, i) => b === want[i]);
+}
+
+// 影響の大きい操作の前に、管理者PINをもう一度確認する
 async function _requireSecurityPass(action) {
-  const p = prompt(`「${action}」の実行にはセキュリティパスワードが必要です。\nパスワードを入力してください：`);
+  const p = prompt(`「${action}」の実行には管理者PINが必要です。\n管理者PINを入力してください：`);
   if (p === null) return false; // キャンセル
-  let ok = false;
-  try { ok = (await _sha256Hex(p)) === _SECURITY_PASS_HASH; } catch (e) { ok = false; }
-  if (!ok) {
-    showToast('パスワードが違います', 'error');
-    return false;
-  }
-  return true;
+  try {
+    if (await _verifyAdminPin(p)) return true;
+    showToast('管理者PINが違います', 'error');
+  } catch (e) { showToast(e.message, 'error'); }
+  return false;
 }
 
 async function resetExcelFile() {
@@ -2647,9 +2670,14 @@ function hideAdminUnlock() {
   document.getElementById('admin-pin-modal').style.display = 'none';
 }
 
-function checkAdminPin() {
+async function checkAdminPin() {
   const entered = document.getElementById('admin-pin-input').value;
-  if (entered === String(CONFIG.adminPin)) {
+  const errEl = document.getElementById('admin-pin-error');
+  errEl.style.display = 'none';
+  let ok = false;
+  errEl.textContent = 'PINが正しくありません';
+  try { ok = await _verifyAdminPin(entered); } catch (e) { errEl.textContent = e.message; }
+  if (ok) {
     sessionStorage.setItem('admin_unlocked', '1');
     hideAdminUnlock();
     // 接続設定を解除
@@ -10184,15 +10212,31 @@ function _planProgress(cur, today) {
     `${label} ${_planJp(cur[k]).slice(5)}${cur[k] > today ? '予定' : '済'}`).join('、');
 }
 
+// 通信が切れたときに、どの段階で失敗したか分かるようにする。3回まで自動でやり直す
+async function _planFetch(step, url, opts) {
+  for (let i = 0; ; i++) {
+    try { return await fetch(url, opts); }
+    catch (e) {
+      if (i >= 3) throw new Error(`${step}で通信に失敗しました。保存は完了していない可能性があります（${e.message}）`);
+      await new Promise(r => setTimeout(r, 700 * (i + 1)));
+    }
+  }
+}
+
 async function _planLoad() {
   await initSharepointDrive();
   const headers = { Authorization: `Bearer ${await getToken()}` };
   const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}`);
-  const meta = await fetch(url + '?$select=id,eTag', { headers, cache: 'no-store' });
+  const meta = await _planFetch('最新データの確認', url, { headers, cache: 'no-store' });
   if (meta.status === 404) return { data: { people: [] }, etag: '' };
   if (!meta.ok) throw new Error(`読み込みエラー（${meta.status}）`);
-  const etag = (await meta.json()).eTag;
-  const res = await fetch(url + ':/content', { headers, cache: 'no-store' });
+  const info = await meta.json();
+  const etag = info.eTag;
+  // 「:/content」は別サイトへ転送され、認証ヘッダー付きだとブラウザに止められることがある。
+  // そのため、転送先（有効時間の短いダウンロード用URL）を、ヘッダーを付けずに直接読む
+  const dl = info['@microsoft.graph.downloadUrl'];
+  if (!dl) throw new Error('読み込みエラー（ダウンロード先を取得できません）');
+  const res = await _planFetch('最新データの読み込み', dl);
   if (!res.ok) throw new Error(`読み込みエラー（${res.status}）`);
   const data = await res.json();
   if (!Array.isArray(data.people)) throw new Error('保存データの形式が正しくありません');
@@ -10206,7 +10250,7 @@ async function _planUpdate(change) {
     change(data);
     const url = 'https://graph.microsoft.com/v1.0' + driveApi(`/root:/${CONFIG.excelFolderName}/${PLAN_FILE}:/content`) +
       (etag ? '' : '?@microsoft.graph.conflictBehavior=fail');
-    const res = await fetch(url, {
+    const res = await _planFetch('保存', url, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${await getToken()}`, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) },
       body: new TextEncoder().encode(JSON.stringify(data, null, 2)),

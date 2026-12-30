@@ -913,6 +913,17 @@
     <!-- 管理者認証後のみ表示 -->
     <div id="settings-admin-section" style="display:none">
       <div class="card">
+        <div class="card-title">受給者証の期限（共同生活援助）</div>
+        <div id="cert-alerts"></div>
+        <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
+          <label class="form-label" for="cert-person">相談員に渡す支援記録の要約</label>
+          <div style="font-size:12px;color:#888;margin-bottom:6px">期限にかかわらず、利用者を選んで作れます</div>
+          <select id="cert-person" class="form-select" style="margin:0 0 8px"></select>
+          <button class="btn btn-secondary" onclick="openCertSummary(document.getElementById('cert-person').value)">要約を作る画面を開く</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title">住居・利用者設定</div>
         <div id="home-list"></div>
         <button class="btn-add-resident" onclick="addHomeBlock()" style="margin-top:8px">
@@ -1405,6 +1416,28 @@
   </div>
 </div>
 
+<!-- 相談員に渡す支援記録の要約 -->
+<div id="cert-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9000;overflow-y:auto">
+  <div style="background:#fff;border-radius:16px;padding:16px;width:min(640px,94vw);margin:24px auto">
+    <div id="cert-title" style="font-size:16px;font-weight:700"></div>
+    <div id="cert-period" style="font-size:12px;color:var(--text-muted);margin:4px 0 10px"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <label style="font-size:12px">記録の開始日<input type="date" id="cert-from" class="form-input" style="margin:0"></label>
+      <label style="font-size:12px">記録の終了日<input type="date" id="cert-to" class="form-input" style="margin:0"></label>
+    </div>
+    <button type="button" class="btn btn-primary" id="cert-run" style="margin-top:10px" onclick="runCertSummary()">日報をAIで要約する</button>
+    <div id="cert-status" style="font-size:12px;margin:8px 0;white-space:pre-line"></div>
+    <div id="cert-result" style="display:none">
+      <div id="cert-sections"></div>
+      <label style="font-size:12px;display:block;margin-top:8px">作成者<input type="text" id="cert-author" class="form-input" style="margin:0"></label>
+      <label style="font-size:13px;display:block;margin:12px 0"><input type="checkbox" id="cert-ok"> 日報と照らして内容を確認し、相談員への提供について本人の同意があることを確認しました</label>
+      <button type="button" class="btn btn-primary" onclick="printCertSummary()">PDFにする</button>
+      <div style="font-size:11px;color:var(--text-muted);margin-top:6px">印刷画面が開きます。送信先（プリンター）で「PDFに保存」を選んでください。要約はアプリに保存されません。</div>
+    </div>
+    <button type="button" class="btn btn-secondary" style="margin-top:10px" onclick="closeCertSummary()">閉じる</button>
+  </div>
+</div>
+
 <!-- KASAN SCREEN -->
 <div id="screen-kasan" class="hidden">
   <div class="app-header">
@@ -1646,7 +1679,7 @@
 // CONFIGURATION — AzureアプリIDをここに設定
 // ==============================
 // アプリのバージョン（更新のたびに日付+連番を上げる。キャッシュ問題の切り分け用）
-const APP_VERSION = 'v2026.12.28-10';
+const APP_VERSION = 'v2026.12.30-1';
 
 const CONFIG = {
   // Azure App Registration の「アプリケーション (クライアント) ID」を入力してください
@@ -2422,6 +2455,7 @@ function loadSettings() {
   const saved = _loadRawSettings();
   renderHomeList(saved.homes);
   renderStaffNameList(saved.staffNames);
+  renderCertAlerts();
   const hasAny = saved.homes.some(h => h.residents.length > 0);
   document.getElementById('main-config-banner').classList.toggle('hidden', hasAny);
   return saved;
@@ -2430,6 +2464,11 @@ function loadSettings() {
 async function saveSettings() {
   try {
     const homes = _collectHomesFromDOM();
+    const badPeriod = homes.flatMap(h => h.residents).filter(r => r.ghPeriods.some(k => !k.from || !k.to || k.from > k.to)).map(r => r.name);
+    if (badPeriod.length) {
+      alert('支給決定期間の開始日と終了日を確認してください（空欄、または終了日が開始日より前になっています）。\n\n' + badPeriod.join('、') + '\n\nまだ保存していません。');
+      return;
+    }
     const staffNames = _collectStaffFromDOM();
     const settings = { homes, staffNames };
     // ローカルに即時保存（画面は先に切り替える）
@@ -2485,12 +2524,16 @@ function _collectHomesFromDOM() {
     capacity: Number(block.querySelector('.home-capacity-input')?.value || 0),
     residents: Array.from(block.querySelectorAll('.resident-list-item')).map(item => {
       const name = item.querySelector('.resident-name-input').value.trim();
-      const kubuns = Array.from(item.querySelectorAll('.kubun-period-row')).map(row => ({
+      const kubuns = Array.from(item.querySelectorAll('.kubun-period-row:not(.gh-period-row)')).map(row => ({
         kubun: row.querySelector('.kubun-select').value,
         from: row.querySelector('.kubun-from').value,
         to:   row.querySelector('.kubun-to').value
       })).filter(k => k.kubun);
-      return { name, kubuns };
+      const ghPeriods = Array.from(item.querySelectorAll('.gh-period-row')).map(row => ({
+        from: row.querySelector('.gh-from').value,
+        to:   row.querySelector('.gh-to').value
+      })).filter(k => k.from || k.to);
+      return { name, kubuns, ghPeriods };
     }).filter(r => r.name)
   })).filter(h => h.name);
 }
@@ -2513,6 +2556,30 @@ function _kubunPeriodHtml(k) {
 
 function toggleKubunSection(btn) {
   btn.closest('.resident-list-item').querySelector('.kubun-section').classList.toggle('open');
+}
+
+// 共同生活援助の支給決定期間（受給者証）。更新のたびに期間を足していく
+function _ghPeriodHtml(k) {
+  k = k || { from: '', to: '' };
+  return `
+    <div class="kubun-period-row gh-period-row">
+      <input type="date" class="gh-from" value="${escHtml(k.from || '')}" style="flex:1;min-width:0">
+      <span style="font-size:12px;color:#888">〜</span>
+      <input type="date" class="gh-to" value="${escHtml(k.to || '')}" style="flex:1;min-width:0">
+      <button class="btn-icon" onclick="this.closest('.gh-period-row').remove()" title="削除">✕</button>
+    </div>`;
+}
+
+function toggleGhSection(btn) {
+  const section = btn.closest('.resident-list-item').querySelector('.gh-section');
+  section.classList.toggle('open');
+  if (section.classList.contains('open') && !section.querySelector('.gh-period-row')) addGhPeriod(section.lastElementChild);
+}
+
+function addGhPeriod(btn) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = _ghPeriodHtml(null);
+  btn.parentElement.insertBefore(tmp.firstElementChild, btn);
 }
 
 function addKubunPeriod(btn) {
@@ -2691,11 +2758,17 @@ function _residentItemHtml(r, i) {
       <div style="display:flex;align-items:center;gap:6px;width:100%">
         <input type="text" class="resident-list-input resident-name-input" value="${escHtml(res.name)}" placeholder="利用者 ${i+1}" style="flex:1;margin:0">
         <button class="btn-secondary" style="font-size:11px;padding:4px 8px;flex-shrink:0" onclick="toggleKubunSection(this)">区分</button>
+        <button class="btn-secondary" style="font-size:11px;padding:4px 8px;flex-shrink:0" onclick="toggleGhSection(this)">支給決定期間</button>
         <button class="btn-icon" onclick="removeResidentField(this)" title="削除">✕</button>
       </div>
       <div class="kubun-section">
         ${kubunRows}
         <button class="btn-secondary" style="font-size:11px;padding:4px 10px;margin-top:4px" onclick="addKubunPeriod(this)">＋ 期間を追加</button>
+      </div>
+      <div class="kubun-section gh-section">
+        <div style="font-size:12px;color:#666;margin-bottom:6px">共同生活援助の支給決定期間（受給者証）。更新したら、新しい期間を追加してください。</div>
+        ${(res.ghPeriods || []).map(k => _ghPeriodHtml(k)).join('')}
+        <button class="btn-secondary" style="font-size:11px;padding:4px 10px;margin-top:4px" onclick="addGhPeriod(this)">＋ 期間を追加</button>
       </div>
     </div>`;
 }
@@ -10239,6 +10312,217 @@ ${LW_TASK_RULES}
   } finally {
     btn.disabled = false;
   }
+}
+
+// ==============================
+// 受給者証の期限（共同生活援助の支給決定期間）と、相談員に渡す支援記録の要約
+// 期限の1か月前から、管理者PINで開いた設定画面に表示する。要約はどこにも保存しない
+// ==============================
+const CERT_SECTIONS = ['健康・服薬', '食事・生活', '日中活動', '特記事項', '今後の課題'];
+let _certTarget = null; // { home, name, period, count, from, to }
+let _certRun = 0;       // 要約の途中で画面を閉じたり別の人を開いたりしたとき、前の結果を捨てるための番号
+
+// いちばん先まで登録されている期間で判断する（更新後の期間を足すと、アラートは消える）
+function _certStatus(r, today) {
+  const last = (r.ghPeriods || []).filter(k => k.to).sort((a, b) => a.to.localeCompare(b.to)).pop() || null;
+  if (!last) return { level: 'none', period: null };
+  return { level: today > last.to ? 'over' : today >= _planAddMonths(last.to, -1) ? 'soon' : 'ok', period: last };
+}
+
+function _certPeople() {
+  return getSettings().homes.flatMap(h => h.residents.filter(r => r && r.name).map(r => ({ home: h.name, name: r.name, ..._certStatus(r, _nsFmt(new Date())) })));
+}
+
+function renderCertAlerts() {
+  const people = _certPeople(), today = _nsFmt(new Date());
+  const key = p => escHtml(JSON.stringify([p.home, p.name]));
+  const days = to => Math.round((new Date(to + 'T00:00:00') - new Date(today + 'T00:00:00')) / 86400000);
+  const hit = people.filter(p => p.level === 'over' || p.level === 'soon').sort((a, b) => a.period.to.localeCompare(b.period.to));
+  const none = people.filter(p => p.level === 'none');
+  document.getElementById('cert-alerts').innerHTML = (hit.length ? hit.map(p => {
+    const over = p.level === 'over';
+    return `<div style="border:1px solid ${over ? '#c62828' : '#b26a00'};background:${over ? '#fdecea' : '#fff4e0'};border-radius:8px;padding:10px;margin-top:6px">
+      <div style="display:flex;justify-content:space-between;gap:8px"><b>${escHtml(p.home)}　${escHtml(p.name)}</b><b style="font-size:12px;white-space:nowrap;color:${over ? '#c62828' : '#8a5200'}">${over ? '期限切れ' : days(p.period.to) ? `あと${days(p.period.to)}日` : '今日まで'}</b></div>
+      <div style="font-size:12px;margin:4px 0 8px">支給決定期間の終わり：${escHtml(_planJp(p.period.to))}</div>
+      <button type="button" class="btn-secondary" style="font-size:12px;padding:6px 10px" data-cert="${key(p)}" onclick="openCertSummary(this.dataset.cert)">支援記録の要約を作る</button>
+    </div>`;
+  }).join('') : '<div style="font-size:13px">1か月以内に期限が来る人はいません</div>') +
+    (none.length ? `<details style="margin-top:10px;font-size:13px"><summary style="cursor:pointer;color:#8a5200">支給決定期間が未登録の人（${none.length}名）</summary><div style="margin-top:4px">${none.map(p => escHtml(`${p.home}　${p.name}`)).join('<br>')}</div></details>` : '');
+  document.getElementById('cert-person').innerHTML = '<option value="">利用者を選んでください</option>' + people.map(p => `<option value="${key(p)}">${escHtml(p.home)}　${escHtml(p.name)}</option>`).join('');
+}
+
+const _certEl = id => document.getElementById('cert-' + id);
+
+function openCertSummary(key) {
+  if (sessionStorage.getItem('admin_unlocked') !== '1') { showToast('管理者PINの入力が必要です', 'error'); return; }
+  if (!key) { showToast('利用者を選んでください', 'error'); return; }
+  const [home, name] = JSON.parse(key);
+  const p = _certPeople().find(x => x.home === home && x.name === name);
+  if (!p) return;
+  const today = _nsFmt(new Date());
+  _certRun++;
+  _certTarget = { home, name, period: p.period };
+  _certEl('title').textContent = `支援記録の要約　${home}　${name}`;
+  _certEl('period').textContent = p.period ? `支給決定期間：${_planJp(p.period.from)}〜${_planJp(p.period.to)}` : '支給決定期間は未登録です';
+  _certEl('from').value = _planAddMonths(today, -1);
+  _certEl('to').value = today;
+  _certEl('status').textContent = '';
+  _certEl('result').style.display = 'none';
+  _certEl('sections').innerHTML = '';
+  _certEl('ok').checked = false;
+  _certEl('run').disabled = false;
+  _certEl('modal').style.display = 'block';
+  document.body.style.overflow = 'hidden';
+}
+
+function closeCertSummary() {
+  if (_certEl('result').style.display !== 'none' && !confirm('要約は保存されません。閉じてよいですか？')) return;
+  _certRun++;
+  _certEl('sections').innerHTML = '';
+  _certEl('result').style.display = 'none';
+  _certEl('modal').style.display = 'none';
+  document.body.style.overflow = '';
+}
+
+// 登録済みの氏名を置き換えてからAIに渡す。長い氏名から順に置き換える
+function _certMask(text, target, residents, staff) {
+  const list = [[target, '本人'], ...residents.filter(n => n !== target).map(n => [n, '他の利用者']), ...staff.filter(n => n !== target).map(n => [n, '職員'])]
+    .filter(([n]) => n && n.length >= 2).sort((a, b) => b[0].length - a[0].length);
+  return list.reduce((t, [n, to]) => t.replace(new RegExp([...n.replace(/\s/g, '')].map(c => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'g'), to), String(text));
+}
+
+function _certRecordText(rows) {
+  const order = { '早朝': 0, '日中': 1, '夜間': 2 };
+  const items = ['利用の有無', '異常の有無', '体調', '支援内容', '食事内容', '活動内容', '連携及び調整', '外泊', '夜間支援', '備考'];
+  return rows.map(r => ({ v: r.values, d: _toDateStr(r.values[VH['報告日']]), t: String(r.values[VH['時間帯']] || '') }))
+    .sort((a, b) => a.d.localeCompare(b.d) || (order[a.t] ?? 9) - (order[b.t] ?? 9))
+    .map(({ v, d, t }) => `【${d} ${t}】` + items.filter(k => String(v[VH[k]] ?? '').trim()).map(k => `${k}:${v[VH[k]]}`).join(' / ')).join('\n');
+}
+
+// AIの返答を見出しごとに分ける。1つでも見出しが無ければ失敗とする
+function _certParse(text) {
+  const out = {};
+  let cur = '';
+  for (const line of String(text).split('\n')) {
+    const m = line.replace(/[*#\s]/g, '').match(/^【(.+?)】$/);
+    if (m) { cur = CERT_SECTIONS.includes(m[1]) ? m[1] : ''; if (cur) out[cur] = ''; continue; }
+    if (cur) out[cur] += line.replace(/\*\*/g, '') + '\n';
+  }
+  if (!CERT_SECTIONS.every(k => (out[k] || '').trim())) throw new Error('要約の形が崩れました。もう一度お試しください');
+  return CERT_SECTIONS.map(k => out[k].trim());
+}
+
+// 要約に残った名前らしい文字を探す（名字だけの記載も拾えるよう、氏名の先頭2文字でも見る）
+function _certNames(text, target, names) {
+  return [...new Set(names.filter(n => n && _planNorm(n) !== _planNorm(target)).map(n => _planNorm(n))
+    .map(n => text.includes(n) ? n : n.length >= 3 && !_planNorm(target).startsWith(n.slice(0, 2)) && text.includes(n.slice(0, 2)) ? n.slice(0, 2) : '').filter(Boolean))];
+}
+
+async function runCertSummary() {
+  const t = _certTarget;
+  if (!t) return;
+  const apiKey = localStorage.getItem('nippou_claude_apikey') || '';
+  if (!apiKey) { showToast('設定画面でClaude APIキーを登録してください', 'error'); return; }
+  if (!state.excelFileId) { showToast('Excelファイルに接続されていません', 'error'); return; }
+  const from = _certEl('from').value, to = _certEl('to').value, status = _certEl('status');
+  if (!from || !to || from > to) { showToast('記録の開始日と終了日を確認してください', 'error'); return; }
+  if (_certEl('result').style.display !== 'none' && !confirm('今の要約は消えます。作り直してよいですか？')) return;
+  const run = ++_certRun;
+  _certEl('run').disabled = true;
+  _certEl('result').style.display = 'none';
+  _certEl('ok').checked = false;
+  status.textContent = '日報を読み込み中...';
+  try {
+    const rows = (await readExcelAllRows()).filter(r => {
+      const d = _toDateStr(r.values[VH['報告日']]);
+      return d >= from && d <= to && _planNorm(r.values[VH['利用者名']]) === _planNorm(t.name);
+    });
+    if (run !== _certRun) return;
+    if (!rows.length) { status.textContent = 'この期間の日報がありません'; return; }
+    status.textContent = `日報${rows.length}件を要約中...（1分ほどかかることがあります）`;
+    const { homes, staffNames } = getSettings();
+    const residents = homes.flatMap(h => h.residents.map(r => r.name)), staff = staffNames.map(x => x.name);
+    const prompt = `あなたは共同生活援助（障害者グループホーム）のサービス管理責任者を補助しています。
+次の「記録」は、利用者1名（以下「本人」）の${from}から${to}までの日報です。相談支援専門員に渡す支援状況の要約を作ってください。
+
+＜記録＞
+${_certMask(_certRecordText(rows), t.name, residents, staff)}
+＜記録ここまで＞
+
+次の5つの見出しを、この順番と表記のまま必ずすべて書いてください。
+【健康・服薬】
+【食事・生活】
+【日中活動】
+【特記事項】
+【今後の課題】
+
+書き方：
+- 各見出しの下に「・」で始まる箇条書きを1〜5個。です・ます調で、簡潔に書く
+- 記録に書かれていることだけを書く。推測や、病状・障害についての判断を加えない
+- 該当する記録がない見出しには「・この期間の記録からは確認できませんでした」と書く
+- 回数や日数は数え間違いを防ぐため書かず、必要なときは日付で示す
+- 「今後の課題」は、記録に繰り返し出てくることや継続中の対応に限る。新しい支援方針は決めない
+- 人の名前は書かない。「本人」「職員」「他の利用者」「家族」などと書く。他の利用者の事情は書かない
+- 本人を尊重した中立的な表現にする
+- 見出しと箇条書き以外の文や、太字などの記号は書かない`;
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-haiku-4-5', max_tokens: 4000, messages: [{ role: 'user', content: prompt }] }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (run !== _certRun) return;
+    if (!res.ok) throw new Error(body.error?.message || `APIエラー: ${res.status}`);
+    if (body.stop_reason === 'max_tokens') throw new Error('要約が長すぎて途中で切れました。期間を短くしてお試しください');
+    const parts = _certParse((body.content || []).filter(c => c.type === 'text').map(c => c.text).join(''));
+    Object.assign(t, { from, to, count: rows.length });
+    _certEl('sections').innerHTML = CERT_SECTIONS.map((k, i) => `<label style="font-size:13px;font-weight:700;display:block;margin-top:10px">${k}<textarea class="form-input cert-text" rows="${Math.min(12, Math.max(3, Math.ceil(parts[i].length / 36) + 1))}" style="margin:4px 0 0;font-size:13px;line-height:1.7;resize:vertical">${escHtml(parts[i])}</textarea></label>`).join('');
+    _certEl('result').style.display = 'block';
+    const found = _certNames(parts.join('\n'), t.name, [...residents, ...staff]);
+    status.textContent = `日報${rows.length}件から作成しました。AIの要約には誤りが含まれることがあります。日報と照らして直してください。` +
+      (found.length ? `\n【確認】ほかの人の名前かもしれない文字があります：${found.join('、')}` : '');
+  } catch (e) {
+    if (run === _certRun) status.textContent = 'エラー: ' + e.message;
+  } finally {
+    if (run === _certRun) _certEl('run').disabled = false;
+  }
+}
+
+function printCertSummary() {
+  if (!_certTarget) return;
+  if (!_certEl('ok').checked) { showToast('内容と本人の同意を確認し、チェックを入れてください', 'error'); return; }
+  const texts = [...document.querySelectorAll('#cert-sections .cert-text')].map(x => x.value.trim());
+  const { homes, staffNames } = getSettings();
+  const found = _certNames(texts.join('\n'), _certTarget.name, [...homes.flatMap(h => h.residents.map(r => r.name)), ...staffNames.map(x => x.name)]);
+  if (found.length && !confirm(`ほかの人の名前かもしれない文字があります：${found.join('、')}\n\nこのままPDFにしてよいですか？`)) return;
+  const win = window.open('', '_blank');
+  if (!win) { showToast('ポップアップがブロックされました。許可してください', 'error'); return; }
+  win.document.write(_certPrintHtml(_certTarget, texts, _certEl('author').value.trim(), _nsFmt(new Date())));
+  win.document.close();
+  setTimeout(() => { win.focus(); win.print(); }, 500);
+}
+
+function _certPrintHtml(t, texts, author, today) {
+  const row = (k, v) => `<tr><th>${k}</th><td>${escHtml(v)}</td></tr>`;
+  return `<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8"><title>支援状況の要約_${escHtml(t.name)}_${today}</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{font-family:'Yu Gothic','Meiryo','Hiragino Kaku Gothic ProN',sans-serif;font-size:10.5pt;line-height:1.7;color:#111;padding:8px}
+  h1{font-size:15pt;color:#1a3a5c;text-align:center;margin-bottom:10px}
+  table{width:100%;border-collapse:collapse;font-size:10pt}
+  th{width:28%;text-align:left;background:#eef3f8;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  th,td{border:1px solid #999;padding:4px 8px}
+  h2{font-size:11.5pt;color:#1a3a5c;border-bottom:1.5px solid #1a3a5c;margin:14px 0 4px;page-break-after:avoid}
+  p{white-space:pre-wrap;overflow-wrap:anywhere}
+  .note{font-size:8.5pt;color:#444;margin-top:16px}
+  @page{size:A4 portrait;margin:14mm 13mm}
+</style></head><body>
+<h1>支援状況の要約（共同生活援助）</h1>
+<table>${row('事業所・住居', `グループホームOne's place　${t.home}`)}${row('利用者氏名', `${t.name} 様`)}${row('支給決定期間', t.period ? `${_planJp(t.period.from)}〜${_planJp(t.period.to)}` : '未登録')}${row('対象の記録', `${_planJp(t.from)}〜${_planJp(t.to)}の日報 ${t.count}件`)}${row('作成日', _planJp(today))}${row('作成者', author)}</table>
+${CERT_SECTIONS.map((k, i) => `<h2>${k}</h2><p>${escHtml(texts[i] || '')}</p>`).join('')}
+<p class="note">日報の記録をもとにAIで要約し、職員が内容を確認して作成しました。個人情報を含むため、取り扱いにご注意ください。</p>
+</body></html>`;
 }
 
 // ==============================
